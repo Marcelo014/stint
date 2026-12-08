@@ -1,7 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { LEAD_TIME_OPTIONS } from "@/lib/reminders";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 
 function leadLabel(days) {
   if (days === 0) return "On the day";
@@ -9,61 +11,24 @@ function leadLabel(days) {
   return `${days} days before`;
 }
 
-export default function NotificationsSection() {
-  const [profile, setProfile] = useState(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
-  const savedTimeout = useRef(null);
+export default function NotificationsSection({ initialProfile }) {
+  const [profile, setProfile] = useState(initialProfile);
+  const saveStatus = useSaveStatus();
 
-  useEffect(() => {
-    let cancelled = false;
-
-    fetch("/api/profile")
-      .then((r) => r.json())
-      .then((d) => {
-        if (cancelled) return;
-        if (d.profile) setProfile(d.profile);
-        else setLoadFailed(true);
-      })
-      .catch(() => {
-        if (!cancelled) setLoadFailed(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
-
-  // Selects and toggles save on change, not on blur.
-  const save = useCallback(async (updates) => {
-    setSaving(true);
-    setShowSaved(false);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-
-    try {
+  // Selects and toggles save on change, not on blur. They render from
+  // `profile` (the last saved row), so a failed save shows the old value.
+  function save(updates) {
+    return saveStatus.track(async () => {
       const res = await fetch("/api/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updates),
       });
-      if (!res.ok) return;
+      if (!res.ok) return { ok: false, error: await errorFrom(res) };
       const data = await res.json();
       setProfile(data.profile);
-      setShowSaved(true);
-      savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-    } catch (err) {
-      console.error("Save failed:", err);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
+    });
+  }
 
   const enabled = profile?.email_notifications_enabled === true;
 
@@ -74,22 +39,14 @@ export default function NotificationsSection() {
         One daily email with interviews, deadlines and reminders that need you.
       </p>
 
-      {loadFailed ? (
-        <p className="mt-4 text-sm text-text-muted">
-          Couldn&apos;t load your preferences. Try reloading the page.
-        </p>
-      ) : !profile ? (
-        <div className="mt-4 space-y-3">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="h-10 animate-pulse rounded-lg bg-bg" />
-          ))}
-        </div>
-      ) : (
+      {(
         <>
           <div className="mt-5 flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <p className="text-sm text-text">Email reminders</p>
-              <p className="mt-0.5 text-xs text-text-muted">
+              <p id="email-reminders-label" className="text-sm text-text">
+                Email reminders
+              </p>
+              <p id="email-reminders-hint" className="mt-0.5 text-xs text-text-muted">
                 Sent once a day, and only when there&apos;s something to say.
               </p>
             </div>
@@ -97,7 +54,8 @@ export default function NotificationsSection() {
               onClick={() => save({ email_notifications_enabled: !enabled })}
               role="switch"
               aria-checked={enabled}
-              aria-label="Email reminders"
+              aria-labelledby="email-reminders-label"
+              aria-describedby="email-reminders-hint"
               className={`relative h-6 w-11 shrink-0 rounded-full transition ${
                 enabled ? "bg-accent" : "bg-border"
               }`}
@@ -137,13 +95,7 @@ export default function NotificationsSection() {
             </p>
           )}
 
-          <p
-            className={`mt-5 text-sm text-accent transition-opacity duration-500 ${
-              saving || showSaved ? "opacity-100" : "opacity-0"
-            }`}
-          >
-            {saving ? "Saving..." : "✓ Saved"}
-          </p>
+          <SaveIndicator status={saveStatus} className="mt-5" />
         </>
       )}
     </section>
@@ -164,7 +116,7 @@ function LeadTimeField({ id, label, value, disabled, onChange }) {
         value={value}
         disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="w-full rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text outline-none transition focus:border-accent disabled:cursor-not-allowed"
+        className="w-full rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text transition focus:border-accent disabled:cursor-not-allowed"
       >
         {LEAD_TIME_OPTIONS.map((days) => (
           <option key={days} value={days}>

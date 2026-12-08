@@ -21,14 +21,14 @@ import { useTheme } from "./ThemeProvider";
  */
 const VARIABLES = {
   light: {
-    colorPrimary: "#7a8c5e",
+    colorPrimary: "#5f6d4a",
     colorBackground: "#fbf6ed",
     colorText: "#2c2a26",
-    colorTextSecondary: "#6b6359",
+    colorTextSecondary: "#5f5850",
     colorInputBackground: "#f5efe6",
     colorInputText: "#2c2a26",
     colorNeutral: "#2c2a26",
-    colorDanger: "#c25450",
+    colorDanger: "#b3423e",
     colorSuccess: "#5ba84a",
     colorWarning: "#d4a72c",
   },
@@ -40,7 +40,7 @@ const VARIABLES = {
     colorInputBackground: "#1f1c17",
     colorInputText: "#f0e9dd",
     colorNeutral: "#f0e9dd",
-    colorDanger: "#d26460",
+    colorDanger: "#d97e7a",
     colorSuccess: "#6bb85a",
     colorWarning: "#e0b541",
   },

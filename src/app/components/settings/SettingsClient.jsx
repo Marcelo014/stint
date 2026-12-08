@@ -1,25 +1,28 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useId, useRef } from "react";
+import Link from "next/link";
 import Navbar from "@/app/components/Navbar";
 import ProfileSection from "./ProfileSection";
 import NotificationsSection from "./NotificationsSection";
 import AutoArchiveSection from "./AutoArchiveSection";
 import AppearanceSection from "./AppearanceSection";
+import DeleteAccountSection from "./DeleteAccountSection";
 import { SHORTCUTS } from "@/lib/shortcuts";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 
 const DEFAULT_NEW_COLOR = "#7A8C5E";
 
-export default function SettingsClient() {
+export default function SettingsClient({ initialProfile }) {
   const [statuses, setStatuses] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
   const [newName, setNewName] = useState("");
   const [newColor, setNewColor] = useState(DEFAULT_NEW_COLOR);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
-  const savedTimeout = useRef(null);
+  const saveStatus = useSaveStatus();
+  const newStatusId = useId();
 
   // include_hidden so hidden statuses can still be managed here
   useEffect(() => {
@@ -32,45 +35,19 @@ export default function SettingsClient() {
       .catch(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
-
-  // Same transient Saving.../Saved indicator as the detail page.
-  const withSaveIndicator = useCallback(async (request) => {
-    setSaving(true);
-    setShowSaved(false);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-
-    try {
-      const ok = await request();
-      if (ok !== false) {
-        setShowSaved(true);
-        savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-      }
-    } catch (err) {
-      console.error("Save failed:", err);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
-
-  const patchStatus = useCallback(
-    (id, updates) =>
-      withSaveIndicator(async () => {
-        const res = await fetch(`/api/statuses/${id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(updates),
-        });
-        if (!res.ok) return false;
-        const data = await res.json();
-        setStatuses((prev) => prev.map((s) => (s.id === id ? data.status : s)));
-      }),
-    [withSaveIndicator]
-  );
+  // Resolves true on success so a row can roll back on failure.
+  function patchStatus(id, updates) {
+    return saveStatus.track(async () => {
+      const res = await fetch(`/api/statuses/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok) return { ok: false, error: await errorFrom(res) };
+      const data = await res.json();
+      setStatuses((prev) => prev.map((s) => (s.id === id ? data.status : s)));
+    });
+  }
 
   // Sends the full ordered id list, so sort_order is renumbered 0..n with
   // no chance of colliding with rows left out of the request.
@@ -80,15 +57,19 @@ export default function SettingsClient() {
 
     const reordered = [...statuses];
     [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
+    const previous = statuses;
     setStatuses(reordered);
 
-    withSaveIndicator(async () => {
+    saveStatus.track(async () => {
       const res = await fetch("/api/statuses/reorder", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: reordered.map((s) => s.id) }),
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        setStatuses(previous);
+        return { ok: false, error: await errorFrom(res) };
+      }
       const data = await res.json();
       setStatuses(data.statuses);
     });
@@ -125,9 +106,14 @@ export default function SettingsClient() {
   async function deleteStatus(id) {
     try {
       const res = await fetch(`/api/statuses/${id}`, { method: "DELETE" });
-      if (res.ok) setStatuses((prev) => prev.filter((s) => s.id !== id));
+      if (res.ok) {
+        setStatuses((prev) => prev.filter((s) => s.id !== id));
+        return null;
+      }
+      return await errorFrom(res, "Couldn't delete this status. Try again.");
     } catch (err) {
       console.error("Delete status failed:", err);
+      return "Couldn't reach Stint. Check your connection and try again.";
     }
   }
 
@@ -140,7 +126,7 @@ export default function SettingsClient() {
             Settings
           </h1>
 
-          <ProfileSection />
+          <ProfileSection initialProfile={initialProfile} />
 
           {/* Status Management */}
           <section className="mt-6 rounded-xl border border-border bg-card p-4 sm:p-6">
@@ -177,7 +163,10 @@ export default function SettingsClient() {
 
             {/* New status */}
             <div className="mt-5 border-t border-border pt-5">
-              <label className="mb-2 block text-sm font-medium text-text-muted">
+              <label
+                htmlFor={newStatusId}
+                className="mb-2 block text-sm font-medium text-text-muted"
+              >
                 New status
               </label>
               <div className="flex flex-wrap items-center gap-2">
@@ -189,11 +178,17 @@ export default function SettingsClient() {
                   className="h-11 w-11 shrink-0 cursor-pointer rounded-md border border-border bg-bg p-1"
                 />
                 <input
+                  id={newStatusId}
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") createStatus();
+                  }}
+                  aria-invalid={Boolean(createError)}
+                  aria-describedby={createError ? `${newStatusId}-error` : undefined}
                   placeholder="e.g. Take-home"
-                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 text-sm text-text placeholder-text-subtle transition focus:border-accent"
                 />
                 <button
                   onClick={createStatus}
@@ -204,24 +199,20 @@ export default function SettingsClient() {
                 </button>
               </div>
               {createError && (
-                <p className="mt-2 text-xs text-status-rejected">{createError}</p>
+                <p id={`${newStatusId}-error`} role="alert" className="mt-2 text-xs text-danger">
+                  {createError}
+                </p>
               )}
             </div>
 
-            <p
-              className={`mt-4 text-sm text-accent transition-opacity duration-500 ${
-                saving || showSaved ? "opacity-100" : "opacity-0"
-              }`}
-            >
-              {saving ? "Saving..." : "\u2713 Saved"}
-            </p>
+            <SaveIndicator status={saveStatus} className="mt-4" />
           </section>
 
-          <AppearanceSection />
+          <AppearanceSection initialProfile={initialProfile} />
 
-          <NotificationsSection />
+          <NotificationsSection initialProfile={initialProfile} />
 
-          <AutoArchiveSection />
+          <AutoArchiveSection initialProfile={initialProfile} />
 
           {/* Keyboard Shortcuts — rendered from SHORTCUTS, the same constant the
               dashboard bindings are documented against, so this list can't
@@ -250,6 +241,18 @@ export default function SettingsClient() {
               ))}
             </div>
           </section>
+
+          <p className="mt-6 text-sm text-text-muted">
+            What Stint stores and how to delete it:{" "}
+            <Link
+              href="/privacy"
+              className="font-medium text-accent underline-offset-2 hover:text-accent-hover hover:underline"
+            >
+              Privacy policy
+            </Link>
+          </p>
+
+          <DeleteAccountSection />
         </div>
       </main>
     </>
@@ -261,16 +264,37 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
   const [color, setColor] = useState(status.color_hex);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const deleteRef = useRef(null);
+  const refocusDelete = useRef(false);
 
+  function cancelDelete() {
+    refocusDelete.current = true;
+    setConfirmDelete(false);
+    setDeleteError("");
+  }
+
+  // Escape cancels the inline confirm; focus goes back to "Delete".
   useEffect(() => {
-    if (!confirmDelete) return;
+    if (!confirmDelete) {
+      if (refocusDelete.current) {
+        refocusDelete.current = false;
+        deleteRef.current?.focus();
+      }
+      return;
+    }
     function handleKey(e) {
-      if (e.key === "Escape") setConfirmDelete(false);
+      if (e.key !== "Escape") return;
+      refocusDelete.current = true;
+      setConfirmDelete(false);
+      setDeleteError("");
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
   }, [confirmDelete]);
 
+  // A rejected rename keeps the typed name in the box (the error is shown by
+  // the section's indicator), so it can be corrected and blurred again.
   function saveName() {
     const trimmed = name.trim();
     if (!trimmed) {
@@ -280,13 +304,19 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
     if (trimmed !== status.name) onPatch(status.id, { name: trimmed });
   }
 
-  function saveColor() {
-    if (color !== status.color_hex) onPatch(status.id, { color_hex: color });
+  // A colour that failed to save snaps back to the stored one: unlike a name,
+  // there's nothing to correct, and leaving it would misreport the status.
+  async function saveColor() {
+    if (color === status.color_hex) return;
+    const ok = await onPatch(status.id, { color_hex: color });
+    if (!ok) setColor(status.color_hex);
   }
 
   async function handleDelete() {
     setDeleting(true);
-    await onDelete();
+    setDeleteError("");
+    const error = await onDelete();
+    if (error) setDeleteError(error);
     setDeleting(false);
   }
 
@@ -302,7 +332,7 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
           onClick={onMoveUp}
           disabled={isFirst}
           aria-label={`Move ${status.name} up`}
-          className="px-2 py-1 text-xs leading-none text-text-subtle transition hover:text-text disabled:opacity-30"
+          className="min-h-6 min-w-8 px-2 py-1 text-xs leading-none text-text-subtle transition hover:text-text disabled:opacity-30"
         >
           ▲
         </button>
@@ -310,7 +340,7 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
           onClick={onMoveDown}
           disabled={isLast}
           aria-label={`Move ${status.name} down`}
-          className="px-2 py-1 text-xs leading-none text-text-subtle transition hover:text-text disabled:opacity-30"
+          className="min-h-6 min-w-8 px-2 py-1 text-xs leading-none text-text-subtle transition hover:text-text disabled:opacity-30"
         >
           ▼
         </button>
@@ -336,8 +366,8 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
           value={name}
           onChange={(e) => setName(e.target.value)}
           onBlur={saveName}
-          aria-label="Status name"
-          className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium text-text outline-none transition hover:border-border focus:border-accent"
+          aria-label={`${status.name} name`}
+          className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium text-text transition hover:border-border focus:border-accent"
         />
       )}
 
@@ -362,29 +392,36 @@ function StatusRow({ status, isFirst, isLast, onPatch, onMoveUp, onMoveDown, onD
       {!status.is_preset &&
         (!confirmDelete ? (
           <button
+            ref={deleteRef}
             onClick={() => setConfirmDelete(true)}
-            className="min-h-9 px-1 text-xs text-text-subtle transition hover:text-status-rejected"
+            className="min-h-9 px-1 text-xs text-text-subtle transition hover:text-danger"
           >
             Delete
           </button>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-text-muted">
               Delete? Its applications move to Applied.
             </span>
             <button
               onClick={handleDelete}
               disabled={deleting}
-              className="rounded-md bg-status-rejected px-2.5 py-1 text-xs font-medium text-white transition hover:bg-status-rejected/80 disabled:opacity-50"
+              className="min-h-9 rounded-md bg-danger px-3 text-xs font-medium text-danger-fg transition hover:brightness-90 disabled:opacity-50"
             >
               {deleting ? "Deleting..." : "Yes"}
             </button>
             <button
-              onClick={() => setConfirmDelete(false)}
-              className="text-xs text-text-muted transition hover:text-text"
+              autoFocus
+              onClick={cancelDelete}
+              className="min-h-9 px-2 text-xs text-text-muted transition hover:text-text"
             >
               Cancel
             </button>
+            {deleteError && (
+              <p role="alert" className="w-full text-xs text-danger">
+                {deleteError}
+              </p>
+            )}
           </div>
         ))}
     </div>

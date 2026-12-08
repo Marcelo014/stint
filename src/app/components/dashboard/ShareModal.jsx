@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import Modal from "@/app/components/ui/Modal";
 import { SHARE_FIELDS } from "@/lib/shareFields";
 
 /**
@@ -9,13 +10,23 @@ import { SHARE_FIELDS } from "@/lib/shareFields";
  * The share row is created lazily on first open, so a user who never opens
  * this modal never has a public_shares row at all.
  */
-export default function ShareModal({ onClose }) {
+export default function ShareModal({ onClose, returnFocusRef }) {
   const [share, setShare] = useState(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
   const copiedTimeout = useRef(null);
+  const linkRef = useRef(null);
+  const regenerateRef = useRef(null);
+  // Set when the inline confirm closes, so focus lands back on "Regenerate
+  // link" instead of falling to <body> when the Yes/Cancel buttons unmount.
+  const refocusRegenerate = useRef(false);
+
+  const id = useId();
+  const titleId = `${id}-title`;
+  const descId = `${id}-desc`;
+  const linkId = `${id}-link`;
 
   const shareUrl = share ? `${window.location.origin}/share/${share.share_id}` : "";
 
@@ -39,16 +50,35 @@ export default function ShareModal({ onClose }) {
     };
   }, []);
 
-  // Escape closes the modal, or backs out of the regenerate confirm first.
+  // The share loads after the dialog opens, so the first field doesn't exist
+  // at mount. Move focus to it once it appears — unless the user has already
+  // moved on (e.g. tabbed to Close).
+  const shareLoaded = share !== null;
   useEffect(() => {
-    function handleKey(e) {
-      if (e.key !== "Escape") return;
-      if (confirmRegenerate) setConfirmRegenerate(false);
-      else onClose();
+    if (!shareLoaded) return;
+    if (document.activeElement?.getAttribute("role") === "dialog") {
+      linkRef.current?.focus();
     }
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [confirmRegenerate, onClose]);
+  }, [shareLoaded]);
+
+  useEffect(() => {
+    if (!confirmRegenerate && refocusRegenerate.current) {
+      refocusRegenerate.current = false;
+      regenerateRef.current?.focus();
+    }
+  }, [confirmRegenerate]);
+
+  function closeConfirm() {
+    refocusRegenerate.current = true;
+    setConfirmRegenerate(false);
+  }
+
+  // Escape backs out of the regenerate confirm before it closes the modal.
+  function handleEscape() {
+    if (!confirmRegenerate) return false;
+    closeConfirm();
+    return true;
+  }
 
   useEffect(() => {
     return () => {
@@ -75,7 +105,7 @@ export default function ShareModal({ onClose }) {
   }, []);
 
   async function regenerate() {
-    setConfirmRegenerate(false);
+    closeConfirm();
     setSaving(true);
     try {
       const res = await fetch("/api/shares/regenerate", { method: "POST" });
@@ -102,22 +132,19 @@ export default function ShareModal({ onClose }) {
   }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-text/30 p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Modal
+      onClose={onClose}
+      onEscape={handleEscape}
+      labelledBy={titleId}
+      describedBy={descId}
+      returnFocusRef={returnFocusRef}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Share your stats"
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-card p-5 sm:p-6"
-      >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h2 className="text-lg font-semibold text-text">Share your stats</h2>
-            <p className="mt-1 text-sm text-text-muted">
+            <h2 id={titleId} className="text-lg font-semibold text-text">
+              Share your stats
+            </h2>
+            <p id={descId} className="mt-1 text-sm text-text-muted">
               A read-only card at an unguessable link. You choose what&apos;s on it.
             </p>
           </div>
@@ -131,11 +158,11 @@ export default function ShareModal({ onClose }) {
         </div>
 
         {loadFailed ? (
-          <p className="mt-5 text-sm text-text-muted">
+          <p role="alert" className="mt-5 text-sm text-text-muted">
             Couldn&apos;t load your share settings. Try again.
           </p>
         ) : !share ? (
-          <div className="mt-5 space-y-2">
+          <div className="mt-5 space-y-2" aria-busy="true" aria-label="Loading share settings">
             {[...Array(6)].map((_, i) => (
               <div key={i} className="h-9 animate-pulse rounded-lg bg-bg" />
             ))}
@@ -144,15 +171,17 @@ export default function ShareModal({ onClose }) {
           <>
             {/* Link */}
             <div className="mt-5">
-              <label className="mb-1.5 block text-xs font-medium text-text-muted">
+              <label htmlFor={linkId} className="mb-1.5 block text-xs font-medium text-text-muted">
                 Your link
               </label>
               <div className="flex items-center gap-2">
                 <input
+                  ref={linkRef}
+                  id={linkId}
                   readOnly
                   value={shareUrl}
                   onFocus={(e) => e.target.select()}
-                  className={`min-h-11 min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 text-xs outline-none ${
+                  className={`min-h-11 min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 text-xs ${
                     share.is_enabled ? "text-text" : "text-text-subtle line-through"
                   }`}
                 />
@@ -214,9 +243,10 @@ export default function ShareModal({ onClose }) {
 
               {!confirmRegenerate ? (
                 <button
+                  ref={regenerateRef}
                   onClick={() => setConfirmRegenerate(true)}
                   disabled={saving}
-                  className="text-xs text-text-subtle transition hover:text-status-rejected disabled:opacity-50"
+                  className="min-h-11 px-1 text-xs text-text-subtle transition hover:text-danger disabled:opacity-50"
                 >
                   Regenerate link
                 </button>
@@ -227,13 +257,16 @@ export default function ShareModal({ onClose }) {
                   </span>
                   <button
                     onClick={regenerate}
-                    className="rounded-md bg-status-rejected px-2.5 py-1 text-xs font-medium text-white transition hover:bg-status-rejected/80"
+                    className="min-h-9 rounded-md bg-danger px-3 text-xs font-medium text-danger-fg transition hover:brightness-90"
                   >
                     Yes
                   </button>
                   <button
-                    onClick={() => setConfirmRegenerate(false)}
-                    className="text-xs text-text-muted transition hover:text-text"
+                    // Focus lands on the SAFE choice, so a stray Enter
+                    // doesn't break the link.
+                    autoFocus
+                    onClick={closeConfirm}
+                    className="min-h-9 px-2 text-xs text-text-muted transition hover:text-text"
                   >
                     Cancel
                   </button>
@@ -251,7 +284,6 @@ export default function ShareModal({ onClose }) {
             </div>
           </>
         )}
-      </div>
-    </div>
+    </Modal>
   );
 }

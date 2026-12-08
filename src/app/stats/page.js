@@ -1,5 +1,6 @@
 import { auth } from "@clerk/nextjs/server";
 import { ensureProfile } from "@/lib/profile";
+import { redirectIfDeletionPending } from "@/lib/accountDeletion";
 import StatsClient from "@/app/components/stats/StatsClient";
 
 export const metadata = {
@@ -8,6 +9,10 @@ export const metadata = {
 
 export default async function StatsPage() {
   const { userId } = await auth();
-  await ensureProfile(userId);
+  try {
+    await ensureProfile(userId);
+  } catch (err) {
+    redirectIfDeletionPending(err);
+  }
   return <StatsClient />;
 }

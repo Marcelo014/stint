@@ -3,6 +3,7 @@ import { readThemePreference } from "@/lib/profile";
 import ClerkThemeProvider from "@/app/components/theme/ClerkThemeProvider";
 import ThemeProvider from "@/app/components/theme/ThemeProvider";
 import ThemeScript from "@/app/components/theme/ThemeScript";
+import SiteFooter from "@/app/components/SiteFooter";
 import "./globals.css";
 
 export const metadata = {
@@ -27,7 +28,10 @@ export default async function RootLayout({ children }) {
       </head>
       <body className="min-h-screen bg-bg text-text antialiased">
         <ThemeProvider serverPreference={themePreference}>
-          <ClerkThemeProvider>{children}</ClerkThemeProvider>
+          <ClerkThemeProvider>
+            {children}
+            <SiteFooter />
+          </ClerkThemeProvider>
         </ThemeProvider>
       </body>
     </html>

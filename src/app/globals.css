@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* A device that can hover with a precise pointer — i.e. probably has a
+   keyboard. Used to show keyboard-shortcut hints only where they apply. */
+@custom-variant fine-pointer (@media (hover: hover) and (pointer: fine));
+
 @theme {
   /* Warm matte palette — Stint design system */
   --color-bg: #f5efe6;
@@ -7,16 +11,33 @@
   --color-card-hover: #f0e9dd;
   --color-border: #e5dccc;
   --color-text: #2c2a26;
-  --color-text-muted: #6b6359;
-  --color-text-subtle: #9c9286;
+  /* Contrast (WCAG AA, 4.5:1 for text) is checked against bg, card and
+     card-hover. Ratios: muted 6.1 / 6.5 / 5.8, subtle 4.8 / 5.1 / 4.5. */
+  --color-text-muted: #5f5850;
+  --color-text-subtle: #71685d;
 
-  --color-accent: #7a8c5e;
-  --color-accent-hover: #8a9d6c;
+  /* accent is used as text AND as a fill under white: 5.2:1 as text on card,
+     5.6:1 under white. Hover goes darker (7.0:1), never lighter. */
+  --color-accent: #5f6d4a;
+  --color-accent-hover: #515e3f;
   --color-accent-soft: #e8ebde;
   /* Text/icon colour that sits ON an accent fill. White works against the
      light-mode olive; the dark-mode accent is a pale olive, so it flips to
      near-black rather than quietly dropping to ~2:1 contrast. */
   --color-accent-fg: #ffffff;
+
+  /* Semantic UI colours, distinct from the status palette: status hexes are
+     tuned as dots and chart fills, not as text. */
+  /* Amber text for warnings (urgent deadline chip): 4.9:1 on its tinted chip. */
+  --color-warning-fg: #7c6119;
+  /* Errors and destructive actions: 5.2:1 as text on card, 5.6:1 under white. */
+  --color-danger: #b3423e;
+  --color-danger-fg: #ffffff;
+  /* Ink on a saturated status fill (the active ★ marker): dark in both
+     themes, since every status hex is mid-to-light. 7.6:1 on Applied amber. */
+  --color-status-fg: #1f1c17;
+  /* Modal backdrop. Dark in BOTH themes, so the page always dims. */
+  --color-overlay: #1f1c17;
 
   /* Status colors — saturated against the matte background */
   --color-status-applied: #d4a72c;
@@ -48,12 +69,17 @@
   --color-border: #3d3830;
   --color-text: #f0e9dd;
   --color-text-muted: #b8ad9d;
-  --color-text-subtle: #8a8175;
+  --color-text-subtle: #a69d90;
 
   --color-accent: #9aae7a;
   --color-accent-hover: #aabd8a;
   --color-accent-soft: #3a3d2e;
   --color-accent-fg: #1f1c17;
+
+  --color-warning-fg: #e0b541;
+  --color-danger: #d97e7a;
+  --color-danger-fg: #1f1c17;
+  --color-overlay: #000000;
 
   /* Status colors stay vivid in dark mode — slightly desaturated for warmth */
   --color-status-applied: #e0b541;
@@ -77,6 +103,21 @@
 
 .dark {
   color-scheme: dark;
+}
+
+/* Visible keyboard focus on every interactive element (WCAG 2.4.7). In the
+   base layer, so a component can still restyle its own ring with a utility.
+   Text fields already turn their border accent on focus; the ring sits flush
+   against that border instead of floating 2px out. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  :is(input, textarea, select):focus-visible {
+    outline-offset: 0;
+  }
 }
 
 html,

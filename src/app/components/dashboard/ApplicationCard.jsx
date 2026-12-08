@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import QuickReminder from "./QuickReminder";
+import StatusMenu from "./StatusMenu";
 import HiredCelebration from "@/app/components/HiredCelebration";
 import { DEADLINE_TONE_CLASS, deadlineWarning } from "@/lib/deadline";
 
@@ -9,13 +10,13 @@ const MARKERS = {
   exclamation: {
     icon: "!",
     label: "Urgent",
-    active: "bg-status-rejected text-white",
+    active: "bg-danger text-danger-fg",
     inactive: "bg-card-hover text-text-subtle",
   },
   star: {
     icon: "★",
     label: "Favorite",
-    active: "bg-status-applied text-white",
+    active: "bg-status-applied text-status-fg",
     inactive: "bg-card-hover text-text-subtle",
   },
   pin: {
@@ -74,9 +75,7 @@ export default function ApplicationCard({
   onCelebrationDone,
 }) {
   const [markers, setMarkers] = useState(application.card_markers || []);
-  const statusRef = useRef(null);
   const cardRef = useRef(null);
-  const dropdownRef = useRef(null);
 
   const status = application.statuses;
   const dateStr = formatDate(application.date_applied);
@@ -115,24 +114,6 @@ export default function ApplicationCard({
     status,
     nowMs,
   });
-
-  useEffect(() => {
-    if (!statusOpen) return;
-    function handleClick(e) {
-      if (statusRef.current && !statusRef.current.contains(e.target)) {
-        onStatusOpenChange?.(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
-  }, [statusOpen, onStatusOpenChange]);
-
-  // Opening via the S shortcut leaves the keyboard inside the menu, so the
-  // arrow keys and Enter pick a status without reaching for the mouse.
-  useEffect(() => {
-    if (!statusOpen) return;
-    dropdownRef.current?.querySelector("button")?.focus();
-  }, [statusOpen]);
 
   // Arrowing off the bottom of the viewport should bring the card to you.
   useEffect(() => {
@@ -213,7 +194,7 @@ export default function ApplicationCard({
         <button
           data-stop-nav
           onClick={onClick}
-          className="block w-full truncate text-left text-sm font-semibold text-text outline-none focus-visible:underline focus-visible:decoration-accent focus-visible:decoration-2 focus-visible:underline-offset-2"
+          className="block w-full truncate text-left text-sm font-semibold text-text focus-visible:underline focus-visible:decoration-accent focus-visible:decoration-2 focus-visible:underline-offset-2"
         >
           {application.company_name}
           <span className="mx-1.5 text-text-subtle">·</span>
@@ -223,47 +204,15 @@ export default function ApplicationCard({
 
       {/* Status picker */}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <div className="relative" ref={statusRef} data-stop-nav>
-          <button
-            onClick={() => onStatusOpenChange?.(!statusOpen)}
-            aria-expanded={statusOpen}
-            aria-haspopup="menu"
-            className="flex min-h-9 items-center gap-2 rounded-md px-2 py-1 text-xs transition hover:bg-card-hover"
-          >
-            <span
-              className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
-              style={{ backgroundColor: status?.color_hex || "#9C9286" }}
-            />
-            <span className="text-text-muted">{status?.name || "No status"}</span>
-          </button>
-
+        <div className="relative" data-stop-nav>
+          <StatusMenu
+            statuses={statuses}
+            currentStatus={status}
+            open={statusOpen}
+            onOpenChange={(open) => onStatusOpenChange?.(open)}
+            onSelect={(statusId) => onStatusChange(application.id, statusId)}
+          />
           <HiredCelebration active={celebrate} onDone={onCelebrationDone} />
-
-          {statusOpen && (
-            <div
-              ref={dropdownRef}
-              role="menu"
-              className="absolute left-0 top-full z-10 mt-1 max-h-64 w-44 overflow-y-auto rounded-lg border border-border bg-card py-1 shadow-lg"
-            >
-              {statuses.map((s) => (
-                <button
-                  key={s.id}
-                  role="menuitem"
-                  onClick={() => {
-                    onStatusChange(application.id, s.id);
-                    onStatusOpenChange?.(false);
-                  }}
-                  className="flex min-h-9 w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-text-muted transition hover:bg-card-hover focus-visible:bg-card-hover focus-visible:outline-none"
-                >
-                  <span
-                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: s.color_hex }}
-                  />
-                  {s.name}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
         {deadline && (

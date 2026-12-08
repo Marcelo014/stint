@@ -7,6 +7,8 @@ import {
   timestampToLocalDate,
   todayLocalDate,
 } from "@/lib/reminders";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 
 /**
  * "Mon, Oct 6" in the browser's own zone. remind_at is timestamptz, so it has
@@ -27,31 +29,17 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
   const [message, setMessage] = useState("");
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
-  const savedTimeout = useRef(null);
+  const saveStatus = useSaveStatus();
 
   const today = todayLocalDate();
-
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
-
-  function flashSaved() {
-    setShowSaved(true);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-  }
 
   async function addReminder() {
     if (!date) return;
 
     setAdding(true);
     setError("");
-    setSaving(true);
-    try {
+    // A rejected reminder keeps the typed date and message for correcting.
+    await saveStatus.track(async () => {
       const res = await fetch(`/api/applications/${applicationId}/reminders`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -61,14 +49,17 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
           remind_at: localDateToTimestamp(date),
           message: message.trim() || null,
         }),
-      });
-      const data = await res.json().catch(() => ({}));
+      }).catch(() => null);
 
-      if (!res.ok) {
-        setError(data.error || "Could not add reminder");
-        return;
+      if (!res?.ok) {
+        const message = res
+          ? await errorFrom(res, "Couldn't add the reminder. Try again.")
+          : "Couldn't reach Stint. Check your connection and try again.";
+        setError(message);
+        return { ok: false, error: message };
       }
 
+      const data = await res.json();
       setReminders((prev) =>
         [...prev, data.reminder].sort(
           (a, b) => Date.parse(a.remind_at) - Date.parse(b.remind_at)
@@ -76,28 +67,24 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
       );
       setDate("");
       setMessage("");
-      flashSaved();
-    } catch (err) {
-      console.error("Add reminder failed:", err);
-      setError("Could not add reminder");
-    } finally {
-      setAdding(false);
-      setSaving(false);
-    }
+    });
+    setAdding(false);
   }
 
-  async function deleteReminder(id) {
+  // Optimistic; put back if the server refuses.
+  function deleteReminder(id) {
     const previous = reminders;
     setReminders((prev) => prev.filter((r) => r.id !== id));
 
-    try {
+    return saveStatus.track(async () => {
       const res = await fetch(`/api/reminders/${id}`, { method: "DELETE" });
-      if (!res.ok) setReminders(previous);
-      else flashSaved();
-    } catch (err) {
-      console.error("Delete reminder failed:", err);
-      setReminders(previous);
-    }
+      if (!res.ok) {
+        return { ok: false, error: await errorFrom(res, "Couldn't delete the reminder.") };
+      }
+    }).then((ok) => {
+      // Covers both a refusal and a network failure.
+      if (!ok) setReminders(previous);
+    });
   }
 
   return (
@@ -142,7 +129,9 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
               setDate(e.target.value);
               setError("");
             }}
-            className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text outline-none transition focus:border-accent sm:w-auto"
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? "reminder-error" : undefined}
+            className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text transition focus:border-accent sm:w-auto"
           />
         </div>
         <div className="min-w-0 flex-1">
@@ -156,10 +145,15 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
             id="reminder-message"
             type="text"
             value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            onChange={(e) => {
+              setMessage(e.target.value);
+              setError("");
+            }}
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? "reminder-error" : undefined}
             placeholder="e.g. Follow up with the recruiter"
             maxLength={MESSAGE_MAX}
-            className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+            className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text placeholder-text-subtle transition focus:border-accent"
           />
         </div>
         <button
@@ -171,26 +165,40 @@ export default function RemindersSection({ applicationId, reminders: initial }) 
         </button>
       </div>
 
-      {error && <p className="mt-2 text-xs text-status-rejected">{error}</p>}
+      {error && (
+        <p id="reminder-error" role="alert" className="mt-2 text-xs text-danger">
+          {error}
+        </p>
+      )}
 
-      <p
-        className={`mt-3 text-sm text-accent transition-opacity duration-500 ${
-          saving || showSaved ? "opacity-100" : "opacity-0"
-        }`}
-      >
-        {saving ? "Saving..." : "✓ Saved"}
-      </p>
+      <SaveIndicator status={saveStatus} className="mt-3" />
     </div>
   );
 }
 
 function ReminderRow({ reminder, today, onDelete }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const deleteRef = useRef(null);
+  const refocusDelete = useRef(false);
 
+  function cancelDelete() {
+    refocusDelete.current = true;
+    setConfirmDelete(false);
+  }
+
+  // Escape cancels; focus goes back to "Delete".
   useEffect(() => {
-    if (!confirmDelete) return;
+    if (!confirmDelete) {
+      if (refocusDelete.current) {
+        refocusDelete.current = false;
+        deleteRef.current?.focus();
+      }
+      return;
+    }
     function handleKey(e) {
-      if (e.key === "Escape") setConfirmDelete(false);
+      if (e.key !== "Escape") return;
+      refocusDelete.current = true;
+      setConfirmDelete(false);
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -207,7 +215,7 @@ function ReminderRow({ reminder, today, onDelete }) {
       </span>
 
       {overdue && (
-        <span className="rounded-full bg-status-rejected/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-status-rejected">
+        <span className="rounded-full bg-danger/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-danger">
           Overdue
         </span>
       )}
@@ -228,8 +236,10 @@ function ReminderRow({ reminder, today, onDelete }) {
 
       {!confirmDelete ? (
         <button
+          ref={deleteRef}
           onClick={() => setConfirmDelete(true)}
-          className="shrink-0 text-xs text-text-subtle transition hover:text-status-rejected"
+          aria-label={`Delete reminder for ${formatReminderDate(reminder.remind_at)}`}
+          className="min-h-9 shrink-0 px-1 text-xs text-text-subtle transition hover:text-danger"
         >
           Delete
         </button>
@@ -238,13 +248,14 @@ function ReminderRow({ reminder, today, onDelete }) {
           <span className="text-xs text-text-muted">Delete?</span>
           <button
             onClick={onDelete}
-            className="rounded-md bg-status-rejected px-2.5 py-1 text-xs font-medium text-white transition hover:bg-status-rejected/80"
+            className="min-h-9 rounded-md bg-danger px-3 text-xs font-medium text-danger-fg transition hover:brightness-90"
           >
             Yes
           </button>
           <button
-            onClick={() => setConfirmDelete(false)}
-            className="text-xs text-text-muted transition hover:text-text"
+            autoFocus
+            onClick={cancelDelete}
+            className="min-h-9 px-2 text-xs text-text-muted transition hover:text-text"
           >
             Cancel
           </button>

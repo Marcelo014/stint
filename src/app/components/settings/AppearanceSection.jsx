@@ -1,78 +1,50 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { useTheme } from "@/app/components/theme/ThemeProvider";
 import { THEME_OPTIONS } from "@/lib/theme";
 import { CARD_SIZE_OPTIONS, resolveCardSize } from "@/lib/cardSize";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 
 /**
  * Appearance and Default Card Size.
  *
  * One component for two sections because both write to /api/profile and share
- * the save indicator — splitting them would mean a second identical GET.
+ * the save indicator. The profile itself is read once, by the settings page.
  *
  * The theme control reads its current value from ThemeProvider rather than
  * from the fetch below: the provider was already seeded with the server value
- * server-side, so the segmented control is correct on first paint instead of
- * flickering through a default while the profile loads.
+ * server-side, so the segmented control is correct on first paint.
  */
-export default function AppearanceSection() {
+export default function AppearanceSection({ initialProfile }) {
+  const router = useRouter();
   const { preference, setPreference } = useTheme();
 
-  const [profile, setProfile] = useState(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
-  const savedTimeout = useRef(null);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    fetch("/api/profile")
-      .then((r) => r.json())
-      .then((d) => {
-        if (cancelled) return;
-        if (d.profile) setProfile(d.profile);
-        else setLoadFailed(true);
-      })
-      .catch(() => {
-        if (!cancelled) setLoadFailed(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
+  const [profile, setProfile] = useState(initialProfile);
+  const saveStatus = useSaveStatus();
 
   // Segmented controls and selects save on change, not on blur.
-  const save = useCallback(async (updates) => {
-    setSaving(true);
-    setShowSaved(false);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-
-    try {
+  function save(updates) {
+    return saveStatus.track(async () => {
       const res = await fetch("/api/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updates),
       });
-      if (!res.ok) return;
+      if (!res.ok) return { ok: false, error: await errorFrom(res) };
       const data = await res.json();
       setProfile(data.profile);
-      setShowSaved(true);
-      savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-    } catch (err) {
-      console.error("Save failed:", err);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
+    });
+  }
+
+  // A new default resizes every card without its own size. Dropping the
+  // client router cache means the dashboard is re-rendered with it on the
+  // next visit, rather than served from a copy made before the change.
+  async function chooseDefaultCardSize(value) {
+    if (await save({ default_card_size: value })) router.refresh();
+  }
 
   // Apply locally first — the theme flips instantly and the write catches up.
   // A failed PATCH leaves this browser on the new theme and the stored value
@@ -83,16 +55,6 @@ export default function AppearanceSection() {
   }
 
   const defaultCardSize = resolveCardSize(null, profile?.default_card_size);
-
-  const indicator = (
-    <p
-      className={`mt-4 text-sm text-accent transition-opacity duration-500 ${
-        saving || showSaved ? "opacity-100" : "opacity-0"
-      }`}
-    >
-      {saving ? "Saving..." : "✓ Saved"}
-    </p>
-  );
 
   return (
     <>
@@ -128,14 +90,13 @@ export default function AppearanceSection() {
           })}
         </div>
 
-        {loadFailed && (
+        {saveStatus.state === "error" && (
           <p className="mt-3 text-xs text-text-subtle">
-            Your theme is applied on this device, but couldn&apos;t be saved to
-            your profile. Try reloading the page.
+            Your choice still applies on this device until you reload.
           </p>
         )}
 
-        {indicator}
+        <SaveIndicator status={saveStatus} className="mt-4" />
       </section>
 
       <section className="mt-6 rounded-xl border border-border bg-card p-4 sm:p-6">
@@ -147,10 +108,9 @@ export default function AppearanceSection() {
         <div className="mt-4">
           <select
             value={defaultCardSize}
-            onChange={(e) => save({ default_card_size: e.target.value })}
-            disabled={!profile}
+            onChange={(e) => chooseDefaultCardSize(e.target.value)}
             aria-label="Default card size"
-            className="min-h-11 w-full rounded-lg border border-border bg-bg px-3 text-sm text-text outline-none transition focus:border-accent disabled:opacity-50 sm:w-auto"
+            className="min-h-11 w-full rounded-lg border border-border bg-bg px-3 text-sm text-text transition focus:border-accent sm:w-auto"
           >
             {CARD_SIZE_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
@@ -159,11 +119,6 @@ export default function AppearanceSection() {
             ))}
           </select>
         </div>
-        {loadFailed && (
-          <p className="mt-3 text-xs text-text-subtle">
-            Couldn&apos;t load your default. Try reloading the page.
-          </p>
-        )}
         <dl className="mt-4 space-y-1.5 text-xs">
           {[
             ["Small", "Company, job title and status."],

@@ -30,6 +30,12 @@ const SORT_OPTIONS = [
 const GRID_CLASS =
   "grid grid-cols-1 items-start gap-4 sm:grid-cols-2 lg:grid-cols-3";
 
+/** Appends `incoming` to `existing`, dropping any id already shown. */
+function mergeUnique(existing, incoming) {
+  const seen = new Set(existing.map((a) => a.id));
+  return [...existing, ...incoming.filter((a) => !seen.has(a.id))];
+}
+
 function sortByStatus(apps) {
   return [...apps].sort((a, b) => {
     const aOrder = a.statuses?.sort_order ?? 999;
@@ -43,6 +49,15 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
   const router = useRouter();
   const [applications, setApplications] = useState([]);
   const [total, setTotal] = useState(0);
+  // How far into the server's ordering we've read. Kept apart from
+  // applications.length because local edits shift that: a card created here
+  // pushes every server row down one (next page would repeat a card), and a
+  // card archived away pulls them up one (next page would skip a card).
+  const [serverOffset, setServerOffset] = useState(0);
+  // Only the newest list request may write state; a slow earlier search
+  // can't overwrite the results of a later one.
+  const requestSeq = useRef(0);
+  const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [search, setSearch] = useState("");
@@ -59,19 +74,26 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
   const [statusOpenId, setStatusOpenId] = useState(null);
   const [celebrateId, setCelebrateId] = useState(null);
   const searchRef = useRef(null);
+  const newCardButtonRef = useRef(null);
+  const shareButtonRef = useRef(null);
+
+  function buildParams(offset) {
+    const params = new URLSearchParams();
+    if (search) params.set("search", search);
+    if (sort && sort !== "status_grouped") params.set("sort", sort);
+    if (view === "archived") params.set("archived", "true");
+    params.set("limit", String(LIMIT));
+    params.set("offset", String(offset));
+    return params;
+  }
 
   const fetchApplications = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      const params = new URLSearchParams();
-      if (search) params.set("search", search);
-      if (sort && sort !== "status_grouped") params.set("sort", sort);
-      if (view === "archived") params.set("archived", "true");
-      params.set("limit", String(LIMIT));
-      params.set("offset", "0");
-
-      const res = await fetch(`/api/applications?${params.toString()}`);
+      const res = await fetch(`/api/applications?${buildParams(0).toString()}`);
       const data = await res.json();
+      if (seq !== requestSeq.current) return;
 
       if (res.ok) {
         const apps =
@@ -80,30 +102,35 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
             : data.applications;
         setApplications(apps);
         setTotal(data.total);
+        setServerOffset(data.applications.length);
       }
     } catch (err) {
       console.error("Failed to fetch applications:", err);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) {
+        setLoading(false);
+        setLoaded(true);
+      }
     }
+    // buildParams reads exactly these three.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, sort, view]);
 
   async function loadMore() {
+    const seq = requestSeq.current;
     setLoadingMore(true);
     try {
-      const params = new URLSearchParams();
-      if (search) params.set("search", search);
-      if (sort && sort !== "status_grouped") params.set("sort", sort);
-      if (view === "archived") params.set("archived", "true");
-      params.set("limit", String(LIMIT));
-      params.set("offset", String(applications.length));
-
-      const res = await fetch(`/api/applications?${params.toString()}`);
+      const res = await fetch(
+        `/api/applications?${buildParams(serverOffset).toString()}`
+      );
       const data = await res.json();
+      // The list was reloaded (new search/sort/view) while this was in flight.
+      if (seq !== requestSeq.current) return;
 
       if (res.ok) {
+        setServerOffset((o) => o + data.applications.length);
         setApplications((prev) => {
-          const merged = [...prev, ...data.applications];
+          const merged = mergeUnique(prev, data.applications);
           return sort === "status_grouped" ? sortByStatus(merged) : merged;
         });
         setTotal(data.total);
@@ -121,8 +148,10 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
   }, [fetchApplications]);
 
   function handleCardCreated(newApp) {
+    // The new row sits at the top of the server's ordering too.
+    setServerOffset((o) => o + 1);
     setApplications((prev) => {
-      const updated = [newApp, ...prev];
+      const updated = [newApp, ...prev.filter((a) => a.id !== newApp.id)];
       return sort === "status_grouped" ? sortByStatus(updated) : updated;
     });
     setTotal((prev) => prev + 1);
@@ -164,9 +193,26 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
   // A row that changes archived state leaves whichever view we're in, so
   // remove it locally and adjust the total rather than refetching the page.
   async function handleArchivedChange(appId, isArchived) {
-    const previous = applications;
+    // Restored in place on failure. Only this one card is put back, so a
+    // concurrent change to another card isn't clobbered by a stale snapshot.
+    const index = applications.findIndex((a) => a.id === appId);
+    const removed = applications[index];
+    if (!removed) return;
+
     setApplications((prev) => prev.filter((a) => a.id !== appId));
     setTotal((prev) => Math.max(0, prev - 1));
+    setServerOffset((o) => Math.max(0, o - 1));
+
+    function restore() {
+      setApplications((prev) => {
+        if (prev.some((a) => a.id === appId)) return prev;
+        const next = [...prev];
+        next.splice(Math.min(index, next.length), 0, removed);
+        return next;
+      });
+      setTotal((prev) => prev + 1);
+      setServerOffset((o) => o + 1);
+    }
 
     try {
       const res = await fetch(`/api/applications/${appId}`, {
@@ -174,15 +220,10 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ is_archived: isArchived }),
       });
-      if (!res.ok) {
-        setApplications(previous);
-        setTotal((prev) => prev + 1);
-      } else {
-        setStatsKey((k) => k + 1);
-      }
+      if (!res.ok) restore();
+      else setStatsKey((k) => k + 1);
     } catch {
-      setApplications(previous);
-      setTotal((prev) => prev + 1);
+      restore();
     }
   }
 
@@ -239,7 +280,9 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
     onCardClick: handleCardClick,
   };
 
-  const hasMore = applications.length < total;
+  // Compared against what we've read from the server, not what's on screen:
+  // deduping can leave the screen short of `total` with nothing left to fetch.
+  const hasMore = serverOffset < total;
 
   return (
     <>
@@ -250,9 +293,15 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
             <h1 className="text-xl font-semibold tracking-tight text-text sm:text-2xl">
               Welcome back, {userName}
             </h1>
-            <p className="mt-1 text-sm text-text-muted">
-              {total} {view === "archived" ? "archived" : "active"} application
-              {total !== 1 ? "s" : ""}
+            <p className="mt-1 text-sm text-text-muted" aria-live="polite">
+              {loaded ? (
+                <>
+                  {total} {view === "archived" ? "archived" : "active"} application
+                  {total !== 1 ? "s" : ""}
+                </>
+              ) : (
+                <span className="invisible">Loading applications</span>
+              )}
             </p>
           </header>
 
@@ -286,7 +335,7 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
                 placeholder="Search by company or job title..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-4 py-2.5 pr-10 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+                className="min-h-11 w-full rounded-lg border border-border bg-card px-4 py-2.5 pr-10 text-sm text-text placeholder-text-subtle transition focus:border-accent"
               />
               {search && (
                 <button
@@ -303,7 +352,7 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
                 value={sort}
                 onChange={(e) => setSort(e.target.value)}
                 aria-label="Sort applications"
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text outline-none transition focus:border-accent sm:w-auto"
+                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text transition focus:border-accent sm:w-auto"
               >
                 {SORT_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -313,6 +362,7 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
               </select>
               <div className="flex items-center gap-2 sm:gap-3">
                 <button
+                  ref={shareButtonRef}
                   onClick={() => setShowShareModal(true)}
                   className="min-h-11 flex-1 rounded-lg border border-border bg-card px-4 text-sm font-medium text-text-muted transition hover:border-accent hover:text-text sm:flex-none"
                 >
@@ -320,6 +370,7 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
                 </button>
                 {view === "active" && (
                   <button
+                    ref={newCardButtonRef}
                     onClick={() => setShowCreateModal(true)}
                     className="min-h-11 flex-1 whitespace-nowrap rounded-lg bg-accent px-5 text-sm font-medium text-accent-fg transition hover:bg-accent-hover sm:flex-none"
                   >
@@ -353,8 +404,27 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
                   ? "Try a different search term"
                   : view === "archived"
                     ? "Archived applications stay here until you restore them"
-                    : "Press N or click + New Card to track your first application"}
+                    : "Track your first application to get started."}
               </p>
+              {!search && view === "active" && (
+                <>
+                  <button
+                    onClick={() => setShowCreateModal(true)}
+                    className="mt-6 min-h-11 rounded-lg bg-accent px-5 text-sm font-medium text-accent-fg transition hover:bg-accent-hover"
+                  >
+                    + New card
+                  </button>
+                  {/* Only where a keyboard is likely: a precise pointer that
+                      can hover. On a phone "press N" means nothing. */}
+                  <p className="mt-3 hidden text-xs text-text-subtle fine-pointer:block">
+                    Tip: press{" "}
+                    <kbd className="rounded border border-border bg-card px-1.5 py-0.5 font-sans text-text-muted">
+                      N
+                    </kbd>{" "}
+                    anywhere on the dashboard to add one.
+                  </p>
+                </>
+              )}
             </div>
           ) : sort === "status_grouped" ? (
             <StatusGroupedGrid applications={applications} {...cardProps} />
@@ -385,13 +455,17 @@ export default function DashboardClient({ userName, statuses, defaultCardSize })
         {showCreateModal && (
           <CreateCardModal
             statuses={statuses}
+            returnFocusRef={newCardButtonRef}
             onClose={() => setShowCreateModal(false)}
             onCreated={handleCardCreated}
           />
         )}
 
         {showShareModal && (
-          <ShareModal onClose={() => setShowShareModal(false)} />
+          <ShareModal
+            onClose={() => setShowShareModal(false)}
+            returnFocusRef={shareButtonRef}
+          />
         )}
       </main>
     </>

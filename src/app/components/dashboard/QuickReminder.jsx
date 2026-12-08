@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   MESSAGE_MAX,
   localDateToTimestamp,
@@ -20,6 +20,7 @@ export default function QuickReminder({ applicationId }) {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
+  const fieldId = useId();
   const popoverRef = useRef(null);
   const savedTimeout = useRef(null);
 
@@ -88,6 +89,10 @@ export default function QuickReminder({ applicationId }) {
 
   return (
     <div className="relative" ref={popoverRef} data-stop-nav>
+      {/* Announces the result after the popover closes. */}
+      <span role="status" aria-live="polite" className="sr-only">
+        {saved ? "Reminder set" : ""}
+      </span>
       <button
         onClick={() => setOpen(!open)}
         aria-expanded={open}
@@ -98,10 +103,16 @@ export default function QuickReminder({ applicationId }) {
 
       {open && (
         <div className="absolute left-0 top-full z-20 mt-1 w-[min(15rem,calc(100vw-3rem))] rounded-lg border border-border bg-card p-3 shadow-lg">
-          <label className="mb-1.5 block text-xs font-medium text-text-muted">
+          <label
+            htmlFor={`${fieldId}-date`}
+            className="mb-1.5 block text-xs font-medium text-text-muted"
+          >
             Remind me on
           </label>
           <input
+            id={`${fieldId}-date`}
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? `${fieldId}-error` : undefined}
             type="date"
             value={date}
             min={today}
@@ -109,18 +120,21 @@ export default function QuickReminder({ applicationId }) {
               setDate(e.target.value);
               setError("");
             }}
-            className="min-h-11 w-full rounded-md border border-border bg-bg px-2 text-xs text-text outline-none transition focus:border-accent"
+            className="min-h-11 w-full rounded-md border border-border bg-bg px-2 text-xs text-text transition focus:border-accent"
           />
           <input
             type="text"
             value={message}
             onChange={(e) => setMessage(e.target.value)}
+            aria-label="Reminder message (optional)"
             placeholder="Optional message"
             maxLength={MESSAGE_MAX}
-            className="mt-2 min-h-11 w-full rounded-md border border-border bg-bg px-2 text-xs text-text placeholder-text-subtle outline-none transition focus:border-accent"
+            className="mt-2 min-h-11 w-full rounded-md border border-border bg-bg px-2 text-xs text-text placeholder-text-subtle transition focus:border-accent"
           />
           {error && (
-            <p className="mt-2 text-xs text-status-rejected">{error}</p>
+            <p id={`${fieldId}-error`} role="alert" className="mt-2 text-xs text-danger">
+              {error}
+            </p>
           )}
           <div className="mt-2.5 flex items-center gap-2">
             <button

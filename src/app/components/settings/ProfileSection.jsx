@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 import { useUser } from "@clerk/nextjs";
 import {
   LINK_LABEL_MAX,
@@ -10,117 +12,61 @@ import {
 } from "@/lib/profileFields";
 
 const FIELD_CLASS =
-  "min-h-11 w-full rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent";
+  "min-h-11 w-full rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent";
 
-export default function ProfileSection() {
+export default function ProfileSection({ initialProfile }) {
   const { user, isLoaded: userLoaded } = useUser();
 
-  const [profile, setProfile] = useState(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
-  const savedTimeout = useRef(null);
+  // `profile` always holds the last-saved row, so a blur can tell whether
+  // anything changed. Each field has local state seeded from it.
+  const [profile, setProfile] = useState(initialProfile);
+  const saveStatus = useSaveStatus();
 
-  // Local state per field, seeded from the server row. `profile` always holds
-  // the last-saved values, so a blur can tell whether anything changed.
-  const [displayName, setDisplayName] = useState("");
-  const [username, setUsername] = useState("");
-  const [linkedin, setLinkedin] = useState("");
-  const [github, setGithub] = useState("");
-  const [customLinks, setCustomLinks] = useState([]);
+  const initialLinks = initialProfile.social_links || emptySocialLinks();
+  const [displayName, setDisplayName] = useState(initialProfile.display_name || "");
+  const [username, setUsername] = useState(initialProfile.username || "");
+  const [linkedin, setLinkedin] = useState(initialLinks.linkedin || "");
+  const [github, setGithub] = useState(initialLinks.github || "");
+  const [customLinks, setCustomLinks] = useState(initialLinks.custom || []);
 
+  const [displayNameError, setDisplayNameError] = useState("");
   const [usernameError, setUsernameError] = useState("");
   const [linksError, setLinksError] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-
-    fetch("/api/profile")
-      .then((r) => r.json())
-      .then((d) => {
-        if (cancelled) return;
-        if (!d.profile) {
-          setLoadFailed(true);
-          return;
-        }
-        seed(d.profile);
-      })
-      .catch(() => {
-        if (!cancelled) setLoadFailed(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-
-    function seed(row) {
-      const links = row.social_links || emptySocialLinks();
-      setProfile(row);
-      setDisplayName(row.display_name || "");
-      setUsername(row.username || "");
-      setLinkedin(links.linkedin || "");
-      setGithub(links.github || "");
-      setCustomLinks(links.custom || []);
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
-
-  // Same transient Saving.../Saved indicator as the detail page.
-  const withSaveIndicator = useCallback(async (request) => {
-    setSaving(true);
-    setShowSaved(false);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-
-    try {
-      const ok = await request();
-      if (ok !== false) {
-        setShowSaved(true);
-        savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-      }
-    } catch (err) {
-      console.error("Save failed:", err);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
 
   /**
    * @param {object} updates
    * @param {(message: string) => void} [onError] - shows a field-level message
+   * @returns {Promise<object|null>} the saved profile, or null on failure
    */
-  const save = useCallback(
-    (updates, onError) =>
-      withSaveIndicator(async () => {
-        const res = await fetch("/api/profile", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(updates),
-        });
-        const data = await res.json().catch(() => ({}));
+  async function save(updates, onError) {
+    let saved = null;
+    await saveStatus.track(async () => {
+      const res = await fetch("/api/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates),
+      });
 
-        if (!res.ok) {
-          onError?.(data.error || "Could not save");
-          return false;
-        }
+      if (!res.ok) {
+        const error = await errorFrom(res);
+        onError?.(error);
+        return { ok: false, error };
+      }
 
-        // Write the response back, so normalised values (lowercased username,
-        // https:// prefixed links) show up in the inputs.
-        setProfile(data.profile);
-        onError?.("");
-        return data.profile;
-      }),
-    [withSaveIndicator]
-  );
+      // Write the response back, so normalised values (lowercased username,
+      // https:// prefixed links) show up in the inputs.
+      const data = await res.json();
+      setProfile(data.profile);
+      onError?.("");
+      saved = data.profile;
+    });
+    return saved;
+  }
 
   function saveDisplayName() {
     const trimmed = displayName.trim();
     if (trimmed === (profile.display_name || "")) return;
-    save({ display_name: trimmed || null });
+    save({ display_name: trimmed || null }, setDisplayNameError);
   }
 
   async function saveUsername() {
@@ -205,28 +151,6 @@ export default function ProfileSection() {
     save({ hide_avatar: !profile.hide_avatar });
   }
 
-  if (loadFailed) {
-    return (
-      <Shell>
-        <p className="mt-4 text-sm text-text-muted">
-          Couldn&apos;t load your profile. Try reloading the page.
-        </p>
-      </Shell>
-    );
-  }
-
-  if (!profile) {
-    return (
-      <Shell>
-        <div className="mt-4 space-y-3">
-          {[...Array(4)].map((_, i) => (
-            <div key={i} className="h-10 animate-pulse rounded-lg bg-bg" />
-          ))}
-        </div>
-      </Shell>
-    );
-  }
-
   return (
     <Shell>
       {/* Photo — always Clerk's image; nothing is uploaded or stored here. */}
@@ -253,12 +177,22 @@ export default function ProfileSection() {
       </div>
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2">
-        <Field label="Display name" htmlFor="display-name">
+        <Field
+          label="Display name"
+          htmlFor="display-name"
+          hint={displayNameError}
+          hasError={Boolean(displayNameError)}
+        >
           <input
             id="display-name"
             type="text"
             value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
+            onChange={(e) => {
+              setDisplayName(e.target.value);
+              setDisplayNameError("");
+            }}
+            aria-invalid={Boolean(displayNameError)}
+            aria-describedby={displayNameError ? "display-name-hint" : undefined}
             onBlur={saveDisplayName}
             placeholder="How your name appears"
             maxLength={80}
@@ -288,6 +222,7 @@ export default function ProfileSection() {
               spellCheck={false}
               maxLength={30}
               aria-invalid={Boolean(usernameError)}
+              aria-describedby="username-hint"
               className={FIELD_CLASS}
             />
           </div>
@@ -305,6 +240,8 @@ export default function ProfileSection() {
               inputMode="url"
               value={linkedin}
               onChange={(e) => setLinkedin(e.target.value)}
+              aria-invalid={Boolean(linksError)}
+              aria-describedby={linksError ? "links-error" : undefined}
               onBlur={() => saveSocialField("linkedin", linkedin)}
               placeholder="linkedin.com/in/yourname"
               className={FIELD_CLASS}
@@ -318,6 +255,8 @@ export default function ProfileSection() {
               inputMode="url"
               value={github}
               onChange={(e) => setGithub(e.target.value)}
+              aria-invalid={Boolean(linksError)}
+              aria-describedby={linksError ? "links-error" : undefined}
               onBlur={() => saveSocialField("github", github)}
               placeholder="github.com/yourname"
               className={FIELD_CLASS}
@@ -330,6 +269,7 @@ export default function ProfileSection() {
             {customLinks.map((link, i) => (
               <CustomLinkRow
                 key={i}
+                index={i}
                 link={link}
                 onChange={(patch) => updateCustomLink(i, patch)}
                 onCommit={() =>
@@ -359,17 +299,13 @@ export default function ProfileSection() {
         </div>
 
         {linksError && (
-          <p className="mt-2 text-xs text-status-rejected">{linksError}</p>
+          <p id="links-error" role="alert" className="mt-2 text-xs text-danger">
+            {linksError}
+          </p>
         )}
       </div>
 
-      <p
-        className={`mt-5 text-sm text-accent transition-opacity duration-500 ${
-          saving || showSaved ? "opacity-100" : "opacity-0"
-        }`}
-      >
-        {saving ? "Saving..." : "✓ Saved"}
-      </p>
+      <SaveIndicator status={saveStatus} className="mt-5" />
     </Shell>
   );
 }
@@ -428,8 +364,10 @@ function Field({ label, htmlFor, hint, hasError, children }) {
       {children}
       {hint && (
         <p
+          id={`${htmlFor}-hint`}
+          role={hasError ? "alert" : undefined}
           className={`mt-1.5 text-xs ${
-            hasError ? "text-status-rejected" : "text-text-subtle"
+            hasError ? "text-danger" : "text-text-subtle"
           }`}
         >
           {hint}
@@ -439,13 +377,29 @@ function Field({ label, htmlFor, hint, hasError, children }) {
   );
 }
 
-function CustomLinkRow({ link, onChange, onCommit, onRemove }) {
+function CustomLinkRow({ index, link, onChange, onCommit, onRemove }) {
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const removeRef = useRef(null);
+  const refocusRemove = useRef(false);
 
+  function cancelRemove() {
+    refocusRemove.current = true;
+    setConfirmRemove(false);
+  }
+
+  // Escape cancels; focus goes back to "Remove".
   useEffect(() => {
-    if (!confirmRemove) return;
+    if (!confirmRemove) {
+      if (refocusRemove.current) {
+        refocusRemove.current = false;
+        removeRef.current?.focus();
+      }
+      return;
+    }
     function handleKey(e) {
-      if (e.key === "Escape") setConfirmRemove(false);
+      if (e.key !== "Escape") return;
+      refocusRemove.current = true;
+      setConfirmRemove(false);
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -459,9 +413,9 @@ function CustomLinkRow({ link, onChange, onCommit, onRemove }) {
         onChange={(e) => onChange({ label: e.target.value })}
         onBlur={onCommit}
         placeholder="Label"
-        aria-label="Link label"
+        aria-label={`Link ${index + 1} label`}
         maxLength={LINK_LABEL_MAX}
-        className="min-h-9 w-24 shrink-0 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-text placeholder-text-subtle outline-none transition hover:border-border focus:border-accent sm:w-28"
+        className="min-h-9 w-24 shrink-0 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-text placeholder-text-subtle transition hover:border-border focus:border-accent sm:w-28"
       />
       <input
         type="url"
@@ -470,13 +424,14 @@ function CustomLinkRow({ link, onChange, onCommit, onRemove }) {
         onChange={(e) => onChange({ url: e.target.value })}
         onBlur={onCommit}
         placeholder="https://example.com"
-        aria-label="Link URL"
-        className="min-h-9 min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-text placeholder-text-subtle outline-none transition hover:border-border focus:border-accent"
+        aria-label={`Link ${index + 1} URL`}
+        className="min-h-9 min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-text placeholder-text-subtle transition hover:border-border focus:border-accent"
       />
       {!confirmRemove ? (
         <button
+          ref={removeRef}
           onClick={() => setConfirmRemove(true)}
-          className="min-h-9 shrink-0 px-1 text-xs text-text-subtle transition hover:text-status-rejected"
+          className="min-h-9 shrink-0 px-1 text-xs text-text-subtle transition hover:text-danger"
         >
           Remove
         </button>
@@ -485,13 +440,14 @@ function CustomLinkRow({ link, onChange, onCommit, onRemove }) {
           <span className="text-xs text-text-muted">Remove?</span>
           <button
             onClick={onRemove}
-            className="rounded-md bg-status-rejected px-2.5 py-1 text-xs font-medium text-white transition hover:bg-status-rejected/80"
+            className="min-h-9 rounded-md bg-danger px-3 text-xs font-medium text-danger-fg transition hover:brightness-90"
           >
             Yes
           </button>
           <button
-            onClick={() => setConfirmRemove(false)}
-            className="text-xs text-text-muted transition hover:text-text"
+            autoFocus
+            onClick={cancelRemove}
+            className="min-h-9 px-2 text-xs text-text-muted transition hover:text-text"
           >
             Cancel
           </button>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useEffect, useId, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Navbar from "@/app/components/Navbar";
 import { ROUND_TYPES } from "@/lib/rounds";
@@ -8,6 +8,8 @@ import { CARD_SIZE_OPTIONS, resolveCardSize } from "@/lib/cardSize";
 import { isHiredStatus } from "@/lib/statuses";
 import HiredCelebration from "@/app/components/HiredCelebration";
 import RemindersSection from "./RemindersSection";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 import {
   localInputToTimestamp,
   timestampToLocalInput,
@@ -24,9 +26,35 @@ const CARD_SIZE_OPTIONS_WITH_DEFAULT = [
   ...CARD_SIZE_OPTIONS,
 ];
 
+/**
+ * Columns the server derives from a field we PATCH, which must travel with it:
+ * a status change brings back the joined status row, archiving stamps
+ * archived_at/reason.
+ */
+const DERIVED_FIELDS = {
+  status_id: ["statuses"],
+  is_archived: ["archived_at", "archived_reason"],
+};
+
+/** `fields` plus their derived columns, picked from `row`. */
+function pickFields(row, fields) {
+  const out = {};
+  for (const field of fields) {
+    out[field] = row[field];
+    for (const extra of DERIVED_FIELDS[field] || []) out[extra] = row[extra];
+  }
+  return out;
+}
+
+function omitKeys(obj, keys) {
+  const next = { ...obj };
+  for (const key of keys) delete next[key];
+  return next;
+}
+
 const MARKER_CONFIG = {
-  exclamation: { icon: "!", label: "Urgent", active: "bg-status-rejected text-white", inactive: "bg-card-hover text-text-subtle" },
-  star: { icon: "★", label: "Favorite", active: "bg-status-applied text-white", inactive: "bg-card-hover text-text-subtle" },
+  exclamation: { icon: "!", label: "Urgent", active: "bg-danger text-danger-fg", inactive: "bg-card-hover text-text-subtle" },
+  star: { icon: "★", label: "Favorite", active: "bg-status-applied text-status-fg", inactive: "bg-card-hover text-text-subtle" },
   pin: { icon: "📌", label: "Pinned", active: "bg-accent text-accent-fg", inactive: "bg-card-hover text-text-subtle" },
   clock: { icon: "⏱", label: "Follow up", active: "bg-status-oa text-white", inactive: "bg-card-hover text-text-subtle" },
 };
@@ -48,15 +76,31 @@ export default function ApplicationDetail({
   const [newStatusColor, setNewStatusColor] = useState(NEW_STATUS_COLOR);
   const [statusError, setStatusError] = useState("");
   const [savingStatus, setSavingStatus] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [addingRound, setAddingRound] = useState(false);
   // Flipped only by a status change that lands on Hired, never by the row's
   // current value — otherwise every visit to a hired card would set it off.
   const [celebrate, setCelebrate] = useState(false);
-  const savedTimeout = useRef(null);
+
+  const saveStatus = useSaveStatus();
+  // Per-field server error, shown next to the field. The field keeps what the
+  // user typed so they can correct it.
+  const [fieldErrors, setFieldErrors] = useState({});
+
+  // Out-of-order protection. Every save takes the next number and stamps it
+  // on each field it writes; a response may only touch fields whose newest
+  // stamp is still its own. So a slow, older save of a field can't overwrite
+  // a newer one — whichever order the responses arrive in.
+  const saveSeq = useRef(0);
+  const latestSeqByField = useRef({});
+  // The row as the server last confirmed it, per field. Rollback target.
+  const confirmed = useRef(initial);
+
+  const deleteButtonRef = useRef(null);
+  const refocusDelete = useRef(false);
+  const fieldId = useId();
 
   const [companyName, setCompanyName] = useState(app.company_name);
   const [jobTitle, setJobTitle] = useState(app.job_title);
@@ -69,64 +113,92 @@ export default function ApplicationDetail({
   const [source, setSource] = useState(app.source || "");
   const [notes, setNotes] = useState(app.notes || "");
 
-  // Clean up timeout on unmount
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
+  /**
+   * PATCHes `updates` and applies the response, field by field.
+   *
+   * On failure, every field this save still owns rolls back to its last
+   * confirmed value in `app` (which is what the status select and the card
+   * size buttons render), and gets the server's message as a field error.
+   * Text inputs have their own local state, so the typed value stays put.
+   */
+  function save(updates) {
+    const fields = Object.keys(updates);
+    const seq = ++saveSeq.current;
+    for (const field of fields) latestSeqByField.current[field] = seq;
+    const owned = () => fields.filter((f) => latestSeqByField.current[f] === seq);
 
-  // Wraps any inline save in the shared transient Saving.../Saved indicator.
-  // `request` resolves false to report a failed save and skip the checkmark.
-  const withSaveIndicator = useCallback(async (request) => {
-    setSaving(true);
-    setShowSaved(false);
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
+    setFieldErrors((prev) => omitKeys(prev, fields));
 
-    try {
-      const ok = await request();
-      if (ok !== false) {
-        setShowSaved(true);
-        savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-      }
-    } catch (err) {
-      console.error("Save failed:", err);
-    } finally {
-      setSaving(false);
-    }
-  }, []);
-
-  const save = useCallback(
-    (updates) =>
-      withSaveIndicator(async () => {
-        const res = await fetch(`/api/applications/${app.id}`, {
+    return saveStatus.track(async () => {
+      let res = null;
+      try {
+        res = await fetch(`/api/applications/${app.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(updates),
         });
-        if (!res.ok) return false;
-        const data = await res.json();
-        setApp(data.application);
-      }),
-    [app.id, withSaveIndicator]
-  );
+      } catch {
+        // Network failure: handled as a failed response below.
+      }
+
+      if (!res?.ok) {
+        const message = res
+          ? await errorFrom(res)
+          : "Couldn't reach Stint. Check your connection and try again.";
+        const mine = owned();
+        // Superseded by a newer save of the same field(s): this failure is
+        // moot, and that newer save reports its own outcome.
+        if (mine.length === 0) return true;
+
+        setApp((prev) => ({ ...prev, ...pickFields(confirmed.current, mine) }));
+        setFieldErrors((prev) => ({
+          ...prev,
+          ...Object.fromEntries(mine.map((f) => [f, message])),
+        }));
+        return { ok: false, error: message };
+      }
+
+      const data = await res.json();
+      const mine = owned();
+      if (mine.length === 0) return true;
+
+      const fresh = {
+        ...pickFields(data.application, mine),
+        updated_at: data.application.updated_at,
+      };
+      confirmed.current = { ...confirmed.current, ...fresh };
+      setApp((prev) => ({ ...prev, ...fresh }));
+    });
+  }
 
   // Rounds are their own rows — saving one never touches the application,
-  // so changing a round can't move the application's status.
-  const saveRound = useCallback(
-    (roundId, updates) =>
-      withSaveIndicator(async () => {
-        const res = await fetch(`/api/rounds/${roundId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(updates),
-        });
-        if (!res.ok) return false;
-        const data = await res.json();
-        setRounds((prev) => prev.map((r) => (r.id === roundId ? data.round : r)));
-      }),
-    [withSaveIndicator]
-  );
+  // so changing a round can't move the application's status. Same
+  // newest-wins rule, keyed by round and field.
+  function saveRound(roundId, updates) {
+    const fields = Object.keys(updates);
+    const seq = ++saveSeq.current;
+    const key = (f) => `round:${roundId}:${f}`;
+    for (const field of fields) latestSeqByField.current[key(field)] = seq;
+    const owned = () => fields.filter((f) => latestSeqByField.current[key(f)] === seq);
+
+    return saveStatus.track(async () => {
+      const res = await fetch(`/api/rounds/${roundId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok) {
+        if (owned().length === 0) return true;
+        return { ok: false, error: await errorFrom(res) };
+      }
+      const data = await res.json();
+      const mine = owned();
+      if (mine.length === 0) return true;
+      setRounds((prev) =>
+        prev.map((r) => (r.id === roundId ? { ...r, ...pickFields(data.round, mine) } : r))
+      );
+    });
+  }
 
   async function addRound() {
     setAddingRound(true);
@@ -156,11 +228,21 @@ export default function ApplicationDetail({
     }
   }
 
+  // Compared against the last saved value, so a value that failed to save is
+  // retried on the next blur even if it wasn't edited again.
   function handleBlur(field, value, original) {
     const trimmed = typeof value === "string" ? value.trim() : value;
     if (trimmed !== (original || "")) {
       save({ [field]: trimmed || null });
     }
+  }
+
+  /** onChange that also clears the field's error once the user edits it. */
+  function editing(field, setter) {
+    return (e) => {
+      setter(e.target.value);
+      if (fieldErrors[field]) setFieldErrors((prev) => omitKeys(prev, [field]));
+    };
   }
 
   async function toggleMarker(markerType) {
@@ -243,21 +325,45 @@ export default function ApplicationDetail({
 
   async function handleDelete() {
     setDeleting(true);
+    setDeleteError("");
     try {
       const res = await fetch(`/api/applications/${app.id}`, {
         method: "DELETE",
       });
-      if (res.ok) router.push("/");
+      if (res.ok) {
+        router.push("/");
+        return;
+      }
+      setDeleteError(await errorFrom(res, "Couldn't delete this application. Try again."));
     } catch (err) {
       console.error("Delete failed:", err);
-      setDeleting(false);
+      setDeleteError("Couldn't reach Stint. Check your connection and try again.");
     }
+    // Only reached on failure: the button has to work again.
+    setDeleting(false);
   }
 
+  function closeDeleteConfirm() {
+    refocusDelete.current = true;
+    setShowDeleteConfirm(false);
+    setDeleteError("");
+  }
+
+  // Escape cancels the inline confirm; closing it puts focus back on the
+  // "Delete this application" button instead of dropping it to <body>.
   useEffect(() => {
-    if (!showDeleteConfirm) return;
+    if (!showDeleteConfirm) {
+      if (refocusDelete.current) {
+        refocusDelete.current = false;
+        deleteButtonRef.current?.focus();
+      }
+      return;
+    }
     function handleKey(e) {
-      if (e.key === "Escape") setShowDeleteConfirm(false);
+      if (e.key !== "Escape") return;
+      refocusDelete.current = true;
+      setShowDeleteConfirm(false);
+      setDeleteError("");
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -286,22 +392,33 @@ export default function ApplicationDetail({
 
           {/* Company + Job Title */}
           <div className="mt-6">
+            {/* Inline-edit headings: no visible label, so they're named for
+                screen readers; the focus ring comes from the global
+                :focus-visible rule. */}
             <input
               type="text"
+              aria-label="Company name"
+              aria-invalid={Boolean(fieldErrors.company_name)}
+              aria-describedby={fieldErrors.company_name ? `${fieldId}-company_name-error` : undefined}
               value={companyName}
-              onChange={(e) => setCompanyName(e.target.value)}
+              onChange={editing("company_name", setCompanyName)}
               onBlur={() => handleBlur("company_name", companyName, app.company_name)}
-              className="w-full bg-transparent text-xl font-semibold text-text outline-none placeholder-text-subtle sm:text-2xl"
+              className="w-full rounded-md bg-transparent text-xl font-semibold text-text placeholder-text-subtle sm:text-2xl"
               placeholder="Company name"
             />
+            <FieldError id={`${fieldId}-company_name-error`} message={fieldErrors.company_name} />
             <input
               type="text"
+              aria-label="Job title"
+              aria-invalid={Boolean(fieldErrors.job_title)}
+              aria-describedby={fieldErrors.job_title ? `${fieldId}-job_title-error` : undefined}
               value={jobTitle}
-              onChange={(e) => setJobTitle(e.target.value)}
+              onChange={editing("job_title", setJobTitle)}
               onBlur={() => handleBlur("job_title", jobTitle, app.job_title)}
-              className="mt-1 w-full bg-transparent text-base text-text-muted outline-none placeholder-text-subtle sm:text-lg"
+              className="mt-1 w-full rounded-md bg-transparent text-base text-text-muted placeholder-text-subtle sm:text-lg"
               placeholder="Job title"
             />
+            <FieldError id={`${fieldId}-job_title-error`} message={fieldErrors.job_title} />
           </div>
 
           {app.is_archived && (
@@ -335,7 +452,9 @@ export default function ApplicationDetail({
                 value={app.status_id || ""}
                 onChange={(e) => handleStatusSelect(e.target.value)}
                 aria-label="Status"
-                className="min-h-11 rounded-lg border border-border bg-card px-3 text-sm text-text outline-none transition focus:border-accent"
+                aria-invalid={Boolean(fieldErrors.status_id)}
+                aria-describedby={fieldErrors.status_id ? `${fieldId}-status_id-error` : undefined}
+                className="min-h-11 rounded-lg border border-border bg-card px-3 text-sm text-text transition focus:border-accent"
               >
                 {statusOptions.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -368,6 +487,8 @@ export default function ApplicationDetail({
             </div>
           </div>
 
+          <FieldError id={`${fieldId}-status_id-error`} message={fieldErrors.status_id} />
+
           {creatingStatus && (
             <div className="mt-3 rounded-lg border border-border bg-card p-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -382,8 +503,9 @@ export default function ApplicationDetail({
                   type="text"
                   value={newStatusName}
                   onChange={(e) => setNewStatusName(e.target.value)}
+                  aria-label="New status name"
                   placeholder="New status name"
-                  className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+                  className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
                 />
                 <button
                   onClick={createAndAssignStatus}
@@ -394,13 +516,13 @@ export default function ApplicationDetail({
                 </button>
                 <button
                   onClick={() => setCreatingStatus(false)}
-                  className="text-sm text-text-muted transition hover:text-text"
+                  className="min-h-11 px-2 text-sm text-text-muted transition hover:text-text"
                 >
                   Cancel
                 </button>
               </div>
               {statusError && (
-                <p className="mt-2 text-xs text-status-rejected">{statusError}</p>
+                <p role="alert" className="mt-2 text-xs text-danger">{statusError}</p>
               )}
             </div>
           )}
@@ -408,10 +530,14 @@ export default function ApplicationDetail({
           {/* Card size — "Default" is card_size = null, which keeps following
               Settings -> Default Card Size rather than pinning a value. */}
           <div className="mt-6">
-            <p className="mb-1.5 text-sm font-medium text-text-muted">
+            <p id={`${fieldId}-card-size`} className="mb-1.5 text-sm font-medium text-text-muted">
               Card size on the dashboard
             </p>
-            <div className="inline-flex flex-wrap rounded-lg border border-border bg-card p-1">
+            <div
+              role="group"
+              aria-labelledby={`${fieldId}-card-size`}
+              className="inline-flex flex-wrap rounded-lg border border-border bg-card p-1"
+            >
               {CARD_SIZE_OPTIONS_WITH_DEFAULT.map((option) => {
                 const selected = (app.card_size ?? null) === option.value;
                 return (
@@ -435,104 +561,130 @@ export default function ApplicationDetail({
                 ? `This card is pinned to ${app.card_size}.`
                 : `Following your default (${resolveCardSize(null, defaultCardSize)}).`}
             </p>
+            <FieldError id={`${fieldId}-card_size-error`} message={fieldErrors.card_size} />
           </div>
 
           {/* Fields grid */}
           <div className="mt-8 grid grid-cols-1 gap-5 sm:grid-cols-2">
-            <Field label="Date Applied">
-              <input
-                type="date"
-                value={dateApplied}
-                onChange={(e) => setDateApplied(e.target.value)}
-                onBlur={() => handleBlur("date_applied", dateApplied, app.date_applied)}
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text outline-none transition focus:border-accent"
-              />
+            <Field label="Date Applied" error={fieldErrors.date_applied}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="date"
+                  value={dateApplied}
+                  onChange={editing("date_applied", setDateApplied)}
+                  onBlur={() => handleBlur("date_applied", dateApplied, app.date_applied)}
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text transition focus:border-accent"
+                />
+              )}
             </Field>
 
-            <Field label="Deadline">
-              <input
-                type="date"
-                value={deadline}
-                onChange={(e) => setDeadline(e.target.value)}
-                onBlur={() => handleBlur("deadline", deadline, app.deadline)}
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text outline-none transition focus:border-accent"
-              />
+            <Field label="Deadline" error={fieldErrors.deadline}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="date"
+                  value={deadline}
+                  onChange={editing("deadline", setDeadline)}
+                  onBlur={() => handleBlur("deadline", deadline, app.deadline)}
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text transition focus:border-accent"
+                />
+              )}
             </Field>
 
-            <Field label="Salary">
-              <input
-                type="text"
-                value={salary}
-                onChange={(e) => setSalary(e.target.value)}
-                onBlur={() => handleBlur("salary", salary, app.salary)}
-                placeholder="e.g. $25/hr or $80,000"
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
-              />
+            <Field label="Salary" error={fieldErrors.salary}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="text"
+                  value={salary}
+                  onChange={editing("salary", setSalary)}
+                  onBlur={() => handleBlur("salary", salary, app.salary)}
+                  placeholder="e.g. $25/hr or $80,000"
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
+                />
+              )}
             </Field>
 
-            <Field label="Source">
-              <select
-                value={source}
-                onChange={(e) => {
-                  setSource(e.target.value);
-                  save({ source: e.target.value || null });
-                }}
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text outline-none transition focus:border-accent"
-              >
-                <option value="">— Select —</option>
-                {SOURCES.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
+            <Field label="Source" error={fieldErrors.source}>
+              {(a11y) => (
+                <select
+                  {...a11y}
+                  value={source}
+                  onChange={(e) => {
+                    setSource(e.target.value);
+                    save({ source: e.target.value || null });
+                  }}
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text transition focus:border-accent"
+                >
+                  <option value="">— Select —</option>
+                  {SOURCES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              )}
             </Field>
 
-            <Field label="Job URL">
-              <input
-                type="url"
-                value={jobUrl}
-                onChange={(e) => setJobUrl(e.target.value)}
-                onBlur={() => handleBlur("job_url", jobUrl, app.job_url)}
-                placeholder="https://..."
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
-              />
+            <Field label="Job URL" error={fieldErrors.job_url}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="url"
+                  value={jobUrl}
+                  onChange={editing("job_url", setJobUrl)}
+                  onBlur={() => handleBlur("job_url", jobUrl, app.job_url)}
+                  placeholder="https://..."
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
+                />
+              )}
             </Field>
 
-            <Field label="Recruiter Name">
-              <input
-                type="text"
-                value={recruiterName}
-                onChange={(e) => setRecruiterName(e.target.value)}
-                onBlur={() => handleBlur("recruiter_name", recruiterName, app.recruiter_name)}
-                placeholder="e.g. Jane Smith"
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
-              />
+            <Field label="Recruiter Name" error={fieldErrors.recruiter_name}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="text"
+                  value={recruiterName}
+                  onChange={editing("recruiter_name", setRecruiterName)}
+                  onBlur={() => handleBlur("recruiter_name", recruiterName, app.recruiter_name)}
+                  placeholder="e.g. Jane Smith"
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
+                />
+              )}
             </Field>
 
-            <Field label="Recruiter Email">
-              <input
-                type="email"
-                value={recruiterEmail}
-                onChange={(e) => setRecruiterEmail(e.target.value)}
-                onBlur={() => handleBlur("recruiter_email", recruiterEmail, app.recruiter_email)}
-                placeholder="e.g. jane@company.com"
-                className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
-              />
+            <Field label="Recruiter Email" error={fieldErrors.recruiter_email}>
+              {(a11y) => (
+                <input
+                  {...a11y}
+                  type="email"
+                  value={recruiterEmail}
+                  onChange={editing("recruiter_email", setRecruiterEmail)}
+                  onBlur={() => handleBlur("recruiter_email", recruiterEmail, app.recruiter_email)}
+                  placeholder="e.g. jane@company.com"
+                  className="min-h-11 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
+                />
+              )}
             </Field>
           </div>
 
           {/* Notes */}
           <div className="mt-8">
-            <label className="mb-1 block text-sm font-medium text-text-muted">Notes</label>
+            <Field label="Notes" error={fieldErrors.notes}>
+              {(a11y) => (
             <textarea
+              {...a11y}
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
+              onChange={editing("notes", setNotes)}
               onBlur={() => handleBlur("notes", notes, app.notes)}
               rows={5}
               placeholder="Anything you want to remember about this application..."
-              className="w-full resize-y rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+              className="w-full resize-y rounded-lg border border-border bg-card px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
             />
+              )}
+            </Field>
           </div>
 
           {/* Interview timeline */}
@@ -573,43 +725,49 @@ export default function ApplicationDetail({
 
           {/* Save indicator + Delete */}
           <div className="mt-12 flex flex-col gap-4 border-t border-border pt-6 sm:flex-row sm:items-center sm:justify-between">
-            <p
-              className={`text-sm text-accent transition-opacity duration-500 ${
-                saving || showSaved ? "opacity-100" : "opacity-0"
-              }`}
-            >
-              {saving ? "Saving..." : "✓ Saved"}
-            </p>
-            <div className="flex flex-wrap items-center gap-4">
+            {/* Pinned to the viewport: the field being edited can be a long
+                way above this footer, especially on a phone. */}
+            <SaveIndicator status={saveStatus} floating />
+            <div className="flex flex-wrap items-center gap-4 sm:ml-auto">
               <button
                 onClick={() => save({ is_archived: !app.is_archived })}
-                className="text-sm font-medium text-accent transition hover:text-accent-hover"
+                className="min-h-11 text-sm font-medium text-accent transition hover:text-accent-hover"
               >
                 {app.is_archived ? "Restore to active" : "Archive"}
               </button>
               {!showDeleteConfirm ? (
                 <button
+                  ref={deleteButtonRef}
                   onClick={() => setShowDeleteConfirm(true)}
-                  className="text-sm text-status-rejected transition hover:text-status-rejected/80"
+                  className="min-h-11 text-sm text-danger transition hover:brightness-90"
                 >
                   Delete this application
                 </button>
               ) : (
-                <div className="flex items-center gap-3">
-                  <p className="text-sm text-text-muted">Permanently delete?</p>
-                  <button
-                    onClick={handleDelete}
-                    disabled={deleting}
-                    className="rounded-lg bg-status-rejected px-4 py-1.5 text-sm font-medium text-white transition hover:bg-status-rejected/80 disabled:opacity-50"
-                  >
-                    {deleting ? "Deleting..." : "Yes, delete"}
-                  </button>
-                  <button
-                    onClick={() => setShowDeleteConfirm(false)}
-                    className="text-sm text-text-muted transition hover:text-text"
-                  >
-                    Cancel
-                  </button>
+                <div className="flex flex-col items-start gap-2">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <p className="text-sm text-text-muted">Permanently delete?</p>
+                    <button
+                      onClick={handleDelete}
+                      disabled={deleting}
+                      className="min-h-11 rounded-lg bg-danger px-4 text-sm font-medium text-danger-fg transition hover:brightness-90 disabled:opacity-50"
+                    >
+                      {deleting ? "Deleting..." : "Yes, delete"}
+                    </button>
+                    <button
+                      // The safe choice takes focus, so a stray Enter can't delete.
+                      autoFocus
+                      onClick={closeDeleteConfirm}
+                      className="min-h-11 px-2 text-sm text-text-muted transition hover:text-text"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {deleteError && (
+                    <p role="alert" className="text-sm text-danger">
+                      {deleteError}
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -620,12 +778,35 @@ export default function ApplicationDetail({
   );
 }
 
-function Field({ label, children }) {
+/**
+ * A labelled field. `children` is a render function handed the props that tie
+ * the control to its label and error: spread them onto the input.
+ */
+function Field({ label, error, children }) {
+  const id = useId();
+  const errorId = `${id}-error`;
   return (
     <div>
-      <label className="mb-1 block text-sm font-medium text-text-muted">{label}</label>
-      {children}
+      <label htmlFor={id} className="mb-1 block text-sm font-medium text-text-muted">
+        {label}
+      </label>
+      {children({
+        id,
+        "aria-invalid": Boolean(error),
+        "aria-describedby": error ? errorId : undefined,
+      })}
+      <FieldError id={errorId} message={error} />
     </div>
+  );
+}
+
+/** A field's save error. role="alert" so it's read out when it appears. */
+function FieldError({ id, message }) {
+  if (!message) return null;
+  return (
+    <p id={id} role="alert" className="mt-1 text-xs text-danger">
+      {message}
+    </p>
   );
 }
 
@@ -640,11 +821,27 @@ function RoundRow({ round, position, onSave, onDelete }) {
   const [notes, setNotes] = useState(round.notes || "");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const removeRef = useRef(null);
+  const refocusRemove = useRef(false);
 
+  function cancelDelete() {
+    refocusRemove.current = true;
+    setConfirmDelete(false);
+  }
+
+  // Escape cancels; either way focus returns to "Remove".
   useEffect(() => {
-    if (!confirmDelete) return;
+    if (!confirmDelete) {
+      if (refocusRemove.current) {
+        refocusRemove.current = false;
+        removeRef.current?.focus();
+      }
+      return;
+    }
     function handleKey(e) {
-      if (e.key === "Escape") setConfirmDelete(false);
+      if (e.key !== "Escape") return;
+      refocusRemove.current = true;
+      setConfirmDelete(false);
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -683,8 +880,8 @@ function RoundRow({ round, position, onSave, onDelete }) {
         <select
           value={round.round_type || ROUND_TYPES[0]}
           onChange={(e) => onSave(round.id, { round_type: e.target.value })}
-          aria-label="Round type"
-          className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text outline-none transition focus:border-accent sm:w-auto"
+          aria-label={`Round ${position} type`}
+          className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text transition focus:border-accent sm:w-auto"
         >
           {ROUND_TYPES.map((t) => (
             <option key={t} value={t}>
@@ -698,8 +895,8 @@ function RoundRow({ round, position, onSave, onDelete }) {
           value={scheduledDate}
           onChange={(e) => setScheduledDate(e.target.value)}
           onBlur={saveScheduledDate}
-          aria-label="Scheduled date and time"
-          className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text outline-none transition focus:border-accent sm:w-auto"
+          aria-label={`Round ${position} date and time`}
+          className="min-h-11 w-full rounded-lg border border-border bg-card px-3 text-sm text-text transition focus:border-accent sm:w-auto"
         />
 
         <label className="flex min-h-11 items-center gap-2 text-sm text-text-muted">
@@ -715,8 +912,9 @@ function RoundRow({ round, position, onSave, onDelete }) {
         <div className="sm:ml-auto">
           {!confirmDelete ? (
             <button
+              ref={removeRef}
               onClick={() => setConfirmDelete(true)}
-              className="text-xs text-text-subtle transition hover:text-status-rejected"
+              className="min-h-11 px-1 text-xs text-text-subtle transition hover:text-danger"
             >
               Remove
             </button>
@@ -726,13 +924,14 @@ function RoundRow({ round, position, onSave, onDelete }) {
               <button
                 onClick={handleDelete}
                 disabled={deleting}
-                className="rounded-md bg-status-rejected px-2.5 py-1 text-xs font-medium text-white transition hover:bg-status-rejected/80 disabled:opacity-50"
+                className="min-h-9 rounded-md bg-danger px-3 text-xs font-medium text-danger-fg transition hover:brightness-90 disabled:opacity-50"
               >
                 {deleting ? "Removing..." : "Yes"}
               </button>
               <button
-                onClick={() => setConfirmDelete(false)}
-                className="text-xs text-text-muted transition hover:text-text"
+                autoFocus
+                onClick={cancelDelete}
+                className="min-h-9 px-2 text-xs text-text-muted transition hover:text-text"
               >
                 Cancel
               </button>
@@ -746,8 +945,9 @@ function RoundRow({ round, position, onSave, onDelete }) {
         onChange={(e) => setNotes(e.target.value)}
         onBlur={() => handleBlur("notes", notes, round.notes)}
         rows={2}
+        aria-label={`Notes for round ${position}`}
         placeholder="Notes for this round..."
-        className="mt-3 w-full resize-y rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle outline-none transition focus:border-accent"
+        className="mt-3 w-full resize-y rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text placeholder-text-subtle transition focus:border-accent"
       />
     </li>
   );

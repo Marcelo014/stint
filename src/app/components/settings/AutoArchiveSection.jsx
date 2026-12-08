@@ -1,85 +1,40 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useId, useState } from "react";
+import SaveIndicator from "@/app/components/ui/SaveIndicator";
+import useSaveStatus, { errorFrom } from "@/app/components/ui/useSaveStatus";
 
 const PRESETS = [30, 60, 90];
 const MIN_DAYS = 1;
 const MAX_DAYS = 365;
 
-export default function AutoArchiveSection() {
-  const [profile, setProfile] = useState(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [showSaved, setShowSaved] = useState(false);
+export default function AutoArchiveSection({ initialProfile }) {
+  const [profile, setProfile] = useState(initialProfile);
+  const saveStatus = useSaveStatus();
+  // Local validation message (out of range). Server errors go through the
+  // shared indicator.
   const [error, setError] = useState("");
-  const savedTimeout = useRef(null);
+  const customId = useId();
 
   // Whether the custom field is showing is UI state, not a stored value: a
   // saved 45 is "custom", a saved 60 is a preset.
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customValue, setCustomValue] = useState("");
+  const savedDays = initialProfile.auto_archive_days;
+  const savedIsCustom = Boolean(savedDays) && !PRESETS.includes(savedDays);
+  const [customOpen, setCustomOpen] = useState(savedIsCustom);
+  const [customValue, setCustomValue] = useState(savedIsCustom ? String(savedDays) : "");
 
-  useEffect(() => {
-    let cancelled = false;
-
-    fetch("/api/profile")
-      .then((r) => r.json())
-      .then((d) => {
-        if (cancelled) return;
-        if (!d.profile) {
-          setLoadFailed(true);
-          return;
-        }
-        setProfile(d.profile);
-        const days = d.profile.auto_archive_days;
-        if (days && !PRESETS.includes(days)) {
-          setCustomOpen(true);
-          setCustomValue(String(days));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setLoadFailed(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimeout.current) clearTimeout(savedTimeout.current);
-    };
-  }, []);
-
-  async function save(days) {
-    setSaving(true);
-    setShowSaved(false);
+  function save(days) {
     setError("");
-    if (savedTimeout.current) clearTimeout(savedTimeout.current);
-
-    try {
+    return saveStatus.track(async () => {
       const res = await fetch("/api/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ auto_archive_days: days }),
       });
-      const data = await res.json().catch(() => ({}));
-
-      if (!res.ok) {
-        setError(data.error || "Could not save");
-        return;
-      }
-
+      if (!res.ok) return { ok: false, error: await errorFrom(res) };
+      const data = await res.json();
       setProfile(data.profile);
-      setShowSaved(true);
-      savedTimeout.current = setTimeout(() => setShowSaved(false), 2500);
-    } catch (err) {
-      console.error("Save failed:", err);
-      setError("Could not save");
-    } finally {
-      setSaving(false);
-    }
+    });
   }
 
   function selectOff() {
@@ -127,13 +82,7 @@ export default function AutoArchiveSection() {
         deleted, and anything with an upcoming interview is left alone.
       </p>
 
-      {loadFailed ? (
-        <p className="mt-4 text-sm text-text-muted">
-          Couldn&apos;t load your preferences. Try reloading the page.
-        </p>
-      ) : !profile ? (
-        <div className="mt-4 h-10 animate-pulse rounded-lg bg-bg" />
-      ) : (
+      {(
         <>
           <div className="mt-5 flex flex-wrap items-center gap-2">
             <Choice label="Off" active={isOff && !customOpen} onClick={selectOff} />
@@ -151,6 +100,7 @@ export default function AutoArchiveSection() {
           {customOpen && (
             <div className="mt-3 flex items-center gap-2">
               <input
+                id={customId}
                 type="number"
                 min={MIN_DAYS}
                 max={MAX_DAYS}
@@ -160,10 +110,14 @@ export default function AutoArchiveSection() {
                   setError("");
                 }}
                 onBlur={saveCustom}
+                aria-describedby={`${customId}-unit${error ? ` ${customId}-error` : ""}`}
+                aria-invalid={Boolean(error)}
                 aria-label="Custom auto-archive days"
-                className="w-24 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text outline-none transition focus:border-accent"
+                className="min-h-11 w-24 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-text transition focus:border-accent"
               />
-              <span className="text-sm text-text-muted">days of no activity</span>
+              <span id={`${customId}-unit`} className="text-sm text-text-muted">
+                days of no activity
+              </span>
             </div>
           )}
 
@@ -173,15 +127,13 @@ export default function AutoArchiveSection() {
               : `Applications with no activity for ${current} days get archived on the next daily run.`}
           </p>
 
-          {error && <p className="mt-2 text-xs text-status-rejected">{error}</p>}
+          {error && (
+            <p id={`${customId}-error`} role="alert" className="mt-2 text-xs text-danger">
+              {error}
+            </p>
+          )}
 
-          <p
-            className={`mt-4 text-sm text-accent transition-opacity duration-500 ${
-              saving || showSaved ? "opacity-100" : "opacity-0"
-            }`}
-          >
-            {saving ? "Saving..." : "✓ Saved"}
-          </p>
+          <SaveIndicator status={saveStatus} className="mt-4" />
         </>
       )}
     </section>
@@ -193,7 +145,7 @@ function Choice({ label, active, onClick }) {
     <button
       onClick={onClick}
       aria-pressed={active}
-      className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition ${
+      className={`min-h-11 rounded-lg px-3.5 text-sm font-medium transition ${
         active
           ? "bg-accent text-accent-fg"
           : "border border-border bg-bg text-text-muted hover:border-accent hover:text-text"
