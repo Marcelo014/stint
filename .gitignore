@@ -43,3 +43,8 @@ next-env.d.ts
 # Generated extension bundle (rebuild with: node extension/build.mjs)
 extension/dist/
 *.pem
+AGENTS.md
+
+# Extension store build (node extension/build.mjs --prod)
+extension/dist-prod/
+extension/*.zip

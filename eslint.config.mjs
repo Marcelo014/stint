@@ -13,6 +13,7 @@ const eslintConfig = defineConfig([
     // Generated extension bundle — esbuild output, including Clerk's minified
     // browser build. Source lives in extension/src.
     "extension/dist/**",
+    "extension/dist-prod/**",
   ]),
 ]);
 
