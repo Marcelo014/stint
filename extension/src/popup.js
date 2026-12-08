@@ -6,6 +6,14 @@ import {
   SIGN_IN_URL,
 } from "./config.js";
 import { scrapeJobPage } from "./scrape.js";
+// Shared with the server, so the popup shows and sends the same canonical
+// URL the duplicate check compares against.
+import { normalizeJobUrl } from "../../src/lib/jobUrl.js";
+
+const NETWORK_ERROR = "Couldn't reach Stint. Check your connection and try again.";
+
+/** Thrown when the server says the session is gone; shows the sign-in view. */
+class SignedOutError extends Error {}
 
 /**
  * Popup entry point. Plain JS — no React, no framework.
@@ -43,6 +51,8 @@ const duplicateBox = el("duplicate");
 const duplicateLink = el("duplicate-link");
 
 let clerk = null;
+/** True while a save request is in flight; a second Enter/click is ignored. */
+let saving = false;
 /** Set once a duplicate has been shown, so Save becomes "save anyway". */
 let acknowledgedDuplicate = false;
 
@@ -89,10 +99,12 @@ async function scrapeActiveTab() {
 async function loadStatuses(headers) {
   try {
     const res = await fetch(`${API_BASE_URL}/api/statuses`, { headers });
+    if (res.status === 401) throw new SignedOutError();
     if (!res.ok) return [];
     const data = await res.json();
     return data.statuses || [];
   } catch (err) {
+    if (err instanceof SignedOutError) throw err;
     console.warn("Could not load statuses:", err);
     return [];
   }
@@ -148,12 +160,21 @@ async function init() {
   }
 
   // Scrape and fetch in parallel — the popup should feel instant.
-  const [scraped, statuses] = await Promise.all([
-    scrapeActiveTab(),
-    loadStatuses(headers),
-  ]);
+  let scraped;
+  let statuses;
+  try {
+    [scraped, statuses] = await Promise.all([scrapeActiveTab(), loadStatuses(headers)]);
+  } catch (err) {
+    // The Clerk session looked valid locally but the server refused it.
+    if (err instanceof SignedOutError) {
+      showView("signedOut");
+      return;
+    }
+    throw err;
+  }
 
   const data = scraped || { job_url: "" };
+  if (data.job_url) data.job_url = normalizeJobUrl(data.job_url);
 
   fields.company.value = data.company_name || "";
   fields.title.value = data.job_title || "";
@@ -200,7 +221,17 @@ async function init() {
   if (existing) showDuplicate(existing);
 }
 
+/** Locks the form while a save is in flight, so Enter can't fire it twice. */
+function setSaving(value) {
+  saving = value;
+  saveButton.disabled = value;
+  for (const input of Object.values(fields)) input.readOnly = value;
+  fields.status.disabled = value;
+  fields.deadline.disabled = value;
+}
+
 async function save() {
+  if (saving) return;
   const company = fields.company.value.trim();
   const title = fields.title.value.trim();
 
@@ -210,7 +241,7 @@ async function save() {
     return;
   }
 
-  saveButton.disabled = true;
+  setSaving(true);
   setStatus("Saving...");
 
   try {
@@ -226,13 +257,18 @@ async function save() {
       body: JSON.stringify({
         company_name: company,
         job_title: title,
-        job_url: fields.url.value.trim() || null,
+        job_url: normalizeJobUrl(fields.url.value.trim()) || null,
         salary: fields.salary.value.trim() || null,
         deadline: fields.deadline.value || null,
         status_id: fields.status.value || null,
         allow_duplicate: acknowledgedDuplicate,
       }),
     });
+
+    if (res.status === 401) {
+      showView("signedOut");
+      return;
+    }
 
     const data = await res.json().catch(() => ({}));
 
@@ -254,9 +290,9 @@ async function save() {
     showView("saved");
   } catch (err) {
     console.error("Save failed:", err);
-    setStatus("Couldn't reach Stint. Is the dev server running?", "error");
+    setStatus(NETWORK_ERROR, "error");
   } finally {
-    saveButton.disabled = false;
+    setSaving(false);
   }
 }
 
@@ -265,7 +301,10 @@ saveButton.addEventListener("click", save);
 // Enter saves from any text field — keeps it to two clicks, or none.
 for (const input of [fields.company, fields.title, fields.salary, fields.url]) {
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") save();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      save();
+    }
   });
 }
 

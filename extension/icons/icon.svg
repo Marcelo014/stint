@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Stint mark: a check over a checklist line, in the accent green and the
+       page cream (#5f6d4a / #f5efe6 from src/app/globals.css). Original. -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#5f6d4a"/>
+  <path d="M34 60 L55 81 L94 40" fill="none" stroke="#f5efe6" stroke-width="15"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M34 98 H94" fill="none" stroke="#f5efe6" stroke-opacity="0.55" stroke-width="9"
+        stroke-linecap="round"/>
+</svg>

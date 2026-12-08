@@ -11,13 +11,13 @@
   --card: #fbf6ed;
   --border: #e5dccc;
   --text: #2c2a26;
-  --text-muted: #6b6359;
-  --text-subtle: #9c9286;
-  --accent: #7a8c5e;
-  --accent-hover: #8a9d6c;
+  --text-muted: #5f5850;
+  --text-subtle: #71685d;
+  --accent: #5f6d4a;
+  --accent-hover: #515e3f;
   --accent-soft: #e8ebde;
   --accent-fg: #ffffff;
-  --error: #c25450;
+  --error: #b3423e;
   --success: #5ba84a;
   --warning: #d4a72c;
 }
@@ -29,12 +29,12 @@
     --border: #3d3830;
     --text: #f0e9dd;
     --text-muted: #b8ad9d;
-    --text-subtle: #8a8175;
+    --text-subtle: #a69d90;
     --accent: #9aae7a;
     --accent-hover: #aabd8a;
     --accent-soft: #3a3d2e;
     --accent-fg: #1f1c17;
-    --error: #d26460;
+    --error: #d97e7a;
     --success: #6bb85a;
     --warning: #e0b541;
   }

@@ -15,12 +15,20 @@
  *
  * Every field except `job_url` may come back null; the popup shows only what
  * was found.
+ *
+ * @param {string} [pageUrl] - only for tests (extension/test/), which load
+ *   fixtures from file:// but need the extractors to see the real board URL.
+ *   The extension calls this with no arguments.
  */
-export function scrapeJobPage() {
+export function scrapeJobPage(pageUrl) {
+  const location = new URL(
+    typeof pageUrl === "string" ? pageUrl : window.location.href
+  );
+
   const result = {
     company_name: null,
     job_title: null,
-    job_url: window.location.href,
+    job_url: location.href,
     salary: null,
     deadline: null,
     detected_by: "fallback",
@@ -148,8 +156,8 @@ export function scrapeJobPage() {
   // ---------------------------------------------------------------------
   // 2. Site-specific extractors
   // ---------------------------------------------------------------------
-  const host = window.location.hostname;
-  const pathParts = window.location.pathname.split("/").filter(Boolean);
+  const host = location.hostname;
+  const pathParts = location.pathname.split("/").filter(Boolean);
 
   /** Turns a URL slug or tenant name into something presentable. */
   const humanize = (slug) =>
@@ -159,47 +167,165 @@ export function scrapeJobPage() {
         .replace(/\b\w/g, (c) => c.toUpperCase())
     );
 
+  /**
+   * Whether text reads as pay: it has a number AND a currency symbol/code, a
+   * "k" amount, or a pay period. "Full-time", "Remote" and "Mid-Senior level"
+   * never pass — they used to land in the salary field.
+   */
+  const looksLikePay = (text) => {
+    if (typeof text !== "string" || !/\d/.test(text)) return false;
+    return (
+      /[$€£¥₹]/.test(text) ||
+      /\b(?:USD|EUR|GBP|CAD|AUD|NZD|CHF|SEK|INR|JPY|SGD)\b/i.test(text) ||
+      /\d\s?[kK]\b/.test(text) ||
+      /(?:\bper\s+|\/\s*)(?:hour|hr|year|yr|annum|month|mo|week|wk)\b/i.test(text) ||
+      /\b(?:hourly|annually|yearly|a year|an hour)\b/i.test(text)
+    );
+  };
+
+  /**
+   * The first pay-like text among every element the selectors match. A
+   * LinkedIn insight line packs several facts ("$120K/yr - $150K/yr ·
+   * Remote · Full-time"), so only the pay segment of it is kept.
+   */
+  const payText = (selectors) => {
+    for (const selector of selectors) {
+      let nodes = [];
+      try {
+        nodes = document.querySelectorAll(selector);
+      } catch {
+        continue;
+      }
+      for (const node of nodes) {
+        // Prefer the innermost element holding the amount, so a block like
+        // <h4>Pay</h4><div>$30/hr</div> doesn't come back as "Pay$30/hr".
+        const leaves = [node, ...node.querySelectorAll("*")].filter(
+          (el) => el.children.length === 0
+        );
+        for (const candidate of [...leaves, node]) {
+          const text = clean(candidate.textContent);
+          if (!text) continue;
+          const segment = text.split(/\s+[·•|]\s+/).find(looksLikePay);
+          if (segment) return clean(segment);
+        }
+      }
+    }
+    return null;
+  };
+
+  const meta = (name) =>
+    clean(
+      document
+        .querySelector(`meta[property="${name}"], meta[name="${name}"]`)
+        ?.getAttribute("content")
+    );
+
+  /**
+   * LinkedIn's own title formats, which outlive its class names:
+   *   guest:     "Acme hiring Software Engineer in Toronto, ON | LinkedIn"
+   *   signed in: "(3) Software Engineer | Acme | LinkedIn"
+   */
+  const parseLinkedInTitle = (raw) => {
+    const title = clean(raw)?.replace(/^\(\d+\)\s*/, "");
+    if (!title) return null;
+    const hiring = title.match(/^(.+?) hiring (.+?)(?: in .+?)?(?: \| LinkedIn)?$/);
+    if (hiring) return { company_name: clean(hiring[1]), job_title: clean(hiring[2]) };
+    const parts = title.split(/\s+\|\s+/).filter((p) => !/^LinkedIn$/i.test(p));
+    if (parts.length >= 2) return { job_title: clean(parts[0]), company_name: clean(parts[1]) };
+    return null;
+  };
+
+  /**
+   * A Greenhouse board embedded on a company's own careers page: the form
+   * lives in an iframe from (job-boards|boards).greenhouse.io, and the page
+   * URL carries ?gh_jid=<job id>.
+   */
+  const greenhouseEmbed = () => {
+    const frame = document.querySelector(
+      'iframe[src*="greenhouse.io"], iframe#grnhse_iframe'
+    );
+    const hasJobId = location.searchParams.has("gh_jid");
+    const hasContainer = Boolean(document.querySelector("#grnhse_app"));
+    if (!frame && !hasJobId && !hasContainer) return null;
+
+    let board = null;
+    try {
+      const src = frame?.getAttribute("src");
+      if (src) board = new URL(src, location.href).searchParams.get("for");
+    } catch {
+      // Unparseable iframe src — fall back to the page itself.
+    }
+    return { board };
+  };
+
   const extractors = {
     linkedin: () => {
       if (!host.includes("linkedin.com")) return null;
+      const fromTitle = parseLinkedInTitle(document.title) || {};
+      const fromOg = parseLinkedInTitle(meta("og:title")) || {};
       return {
-        // Signed-in and signed-out LinkedIn render completely different DOMs.
-        job_title: textOf([
-          ".job-details-jobs-unified-top-card__job-title h1",
-          ".job-details-jobs-unified-top-card__job-title",
-          "h1.top-card-layout__title",
-          ".topcard__title",
-          "h1",
-        ]),
-        company_name: textOf([
-          ".job-details-jobs-unified-top-card__company-name a",
-          ".job-details-jobs-unified-top-card__company-name",
-          ".topcard__org-name-link",
-          ".top-card-layout__second-subline a",
-        ]),
-        salary: textOf([
+        // Signed-in and signed-out LinkedIn render completely different DOMs,
+        // and both rename classes regularly — hence the title/meta fallbacks.
+        job_title:
+          textOf([
+            ".job-details-jobs-unified-top-card__job-title h1",
+            ".job-details-jobs-unified-top-card__job-title",
+            "h1.top-card-layout__title",
+            ".topcard__title",
+            '[class*="top-card"] h1',
+          ]) ||
+          fromOg.job_title ||
+          fromTitle.job_title,
+        company_name:
+          textOf([
+            ".job-details-jobs-unified-top-card__company-name a",
+            ".job-details-jobs-unified-top-card__company-name",
+            ".topcard__org-name-link",
+            ".top-card-layout__second-subline a",
+            '[class*="top-card"] a[href*="/company/"]',
+          ]) ||
+          fromOg.company_name ||
+          fromTitle.company_name,
+        salary: payText([
           ".job-details-jobs-unified-top-card__job-insight span",
+          ".job-details-preferences-and-skills__pill",
           ".compensation__salary",
+          '[class*="salary"]',
         ]),
       };
     },
 
     greenhouse: () => {
-      if (!host.includes("greenhouse.io")) return null;
+      if (host.includes("greenhouse.io")) {
+        return {
+          job_title: textOf([
+            "h1.app-title",
+            ".job__title h1",
+            '[class*="job-title"]',
+            "h1",
+          ]),
+          company_name:
+            stripLeadingAt(
+              textOf([".company-name", ".job__company", '[class*="company-name"]'])
+            ) ||
+            // boards.greenhouse.io/{company}/jobs/{id}
+            humanize(pathParts[0]),
+          salary: payText(['[class*="pay-range"]', '[class*="compensation"]']),
+        };
+      }
+
+      // Embedded on the company's own site. The iframe is cross-origin and
+      // can't be read, so the title comes from the host page; the company
+      // from the board slug in the iframe URL, else the site's own name.
+      const embed = greenhouseEmbed();
+      if (!embed) return null;
       return {
-        job_title: textOf([
-          "h1.app-title",
-          ".job__title h1",
-          '[class*="job-title"]',
-          "h1",
-        ]),
+        job_title: textOf(["h1"]),
         company_name:
-          stripLeadingAt(
-            textOf([".company-name", ".job__company", '[class*="company-name"]'])
-          ) ||
-          // boards.greenhouse.io/{company}/jobs/{id}
-          humanize(pathParts[0]),
-        salary: textOf(['[class*="pay-range"]', '[class*="compensation"]']),
+          humanize(embed.board) ||
+          meta("og:site_name") ||
+          humanize(host.replace(/^(www|careers|jobs)\./, "").split(".")[0]),
+        salary: payText(['[class*="pay-range"]', '[class*="salary"]', '[class*="compensation"]']),
       };
     },
 
@@ -211,7 +337,14 @@ export function scrapeJobPage() {
           clean(document.querySelector(".main-header-logo img")?.alt) ||
           // jobs.lever.co/{company}/{id} — reliable even when the DOM shifts
           humanize(pathParts[0]),
-        salary: textOf(['[class*="salary"]', ".posting-categories .commitment"]),
+        // .posting-categories holds location, team and commitment
+        // ("Full-time"); only a pay-like entry counts.
+        salary: payText([
+          '[data-qa="salary-range"]',
+          '[class*="salary"]',
+          '[class*="compensation"]',
+          ".posting-categories > *",
+        ]),
       };
     },
 
@@ -229,7 +362,7 @@ export function scrapeJobPage() {
           textOf(['[data-automation-id="jobPostingCompany"]']) ||
           // {tenant}.wd1.myworkdayjobs.com
           humanize(host.split(".")[0]),
-        salary: textOf(['[data-automation-id="payRange"]']),
+        salary: payText(['[data-automation-id="payRange"]']),
       };
     },
   };
@@ -243,6 +376,10 @@ export function scrapeJobPage() {
 
     // Titles are near-universally "Job Title - Company" or "Job Title | Company".
     const parts = raw.split(/\s+[-|–—·]\s+/);
+    // A trailing site name ("| LinkedIn", "| Indeed") isn't the company.
+    while (parts.length > 2 && /^(LinkedIn|Indeed|Glassdoor|Careers)$/i.test(parts[parts.length - 1])) {
+      parts.pop();
+    }
     if (parts.length >= 2) {
       return {
         job_title: clean(parts[0]),

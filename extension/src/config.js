@@ -1,28 +1,24 @@
 /**
- * Stint extension configuration.
- *
- * Switching to production is a one-line change per constant below — nothing
- * else in the extension hardcodes a URL.
+ * Stint extension configuration — injected by extension/build.mjs at build
+ * time. Nothing in the extension hardcodes a URL or key; see build.mjs for
+ * where each value comes from (dev defaults vs. --prod requirements).
  */
 
-/** Stint's origin. Production: "https://stint.yourdomain.com" */
-export const API_BASE_URL = "http://localhost:3000";
+/* global __STINT_SITE_URL__, __STINT_CLERK_PUBLISHABLE_KEY__, __STINT_CLERK_SYNC_HOST__ */
 
-/**
- * Clerk publishable key for this instance. Public by design (it ships in the
- * web app's client bundle too), so it's safe to keep here.
- * Copy the value of NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY from .env.local.
- */
-export const CLERK_PUBLISHABLE_KEY = "pk_test_bWVldC1ib2JjYXQtNzUuY2xlcmsuYWNjb3VudHMuZGV2JA";
+/** Stint's origin, e.g. "http://localhost:3002" or "https://stint.example.com". */
+export const API_BASE_URL = __STINT_SITE_URL__;
+
+/** Clerk publishable key. Public by design — it ships in the web app too. */
+export const CLERK_PUBLISHABLE_KEY = __STINT_CLERK_PUBLISHABLE_KEY__;
 
 /**
- * The host whose Clerk session this extension piggybacks on — this is what
- * makes sign-in silent.
- *
- * Development: "http://localhost" (no port — Clerk matches on host).
- * Production:  your Clerk Frontend API origin, e.g. "https://clerk.yourdomain.com"
+ * Where the extension reads the existing Stint sign-in from (Clerk's
+ * "sync host"). Derived from the key by build.mjs: a development instance
+ * keeps its session on the site's own host; a production instance on its
+ * Clerk Frontend API host (clerk.<your-domain>).
  */
-export const CLERK_SYNC_HOST = "http://localhost";
+export const CLERK_SYNC_HOST = __STINT_CLERK_SYNC_HOST__;
 
 /** Where to send someone who isn't signed in. */
 export const SIGN_IN_URL = `${API_BASE_URL}/sign-in`;
