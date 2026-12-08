@@ -1,5 +1,5 @@
 import { clerkClient } from "@clerk/nextjs/server";
-import { getSupabaseAdmin } from "./supabase";
+import { fetchAllRows, getSupabaseAdmin } from "./supabase";
 import { computeStats } from "./stats";
 import { normalizeSocialLinks } from "./profileFields";
 import { isValidShareId } from "./shareFields";
@@ -32,20 +32,24 @@ export async function buildPublicShare(shareId) {
 
   const ownerId = share.clerk_user_id;
 
-  const [appsResult, eventsResult, statusesResult, profileResult] =
+  // Paged to completion, same as /api/stats, so a share card can't show
+  // numbers computed from a truncated set.
+  const [applications, events, statusesResult, profileResult] =
     await Promise.all([
-      supabase
-        .from("applications")
-        .select(
-          "id, company_name, job_title, status_id, date_applied, source, is_archived, interview_rounds(id, is_completed)"
-        )
-        .eq("clerk_user_id", ownerId)
-        .limit(10000),
-      supabase
-        .from("status_events")
-        .select("application_id, status_id, changed_at")
-        .eq("clerk_user_id", ownerId)
-        .limit(10000),
+      fetchAllRows(() =>
+        supabase
+          .from("applications")
+          .select(
+            "id, company_name, job_title, status_id, date_applied, source, is_archived, interview_rounds(id, is_completed)"
+          )
+          .eq("clerk_user_id", ownerId)
+      ),
+      fetchAllRows(() =>
+        supabase
+          .from("status_events")
+          .select("id, application_id, status_id, changed_at")
+          .eq("clerk_user_id", ownerId)
+      ),
       supabase
         .from("statuses")
         .select("id, name, color_hex, sort_order")
@@ -57,13 +61,11 @@ export async function buildPublicShare(shareId) {
         .maybeSingle(),
     ]);
 
-  if (appsResult.error) throw new Error(appsResult.error.message);
-  if (eventsResult.error) throw new Error(eventsResult.error.message);
   if (statusesResult.error) throw new Error(statusesResult.error.message);
 
   const { summary } = computeStats({
-    applications: appsResult.data || [],
-    events: eventsResult.data || [],
+    applications,
+    events,
     statuses: statusesResult.data || [],
   });
 

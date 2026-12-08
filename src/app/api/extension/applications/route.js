@@ -2,6 +2,9 @@ import { auth } from "@clerk/nextjs/server";
 import { ensureProfile } from "@/lib/profile";
 import { getSupabaseAdmin } from "@/lib/supabase";
 import { createApplication } from "@/lib/applications";
+import { validateUrl } from "@/lib/profileFields";
+import { normalizeJobUrl } from "@/lib/jobUrl";
+import { badRequest, readJsonObject } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -18,16 +21,35 @@ function summarize(application) {
 }
 
 /**
- * Finds this user's existing card for a job URL, if any. Matches on the exact
- * stored string: normalising URLs (stripping query params, say) would be
- * guesswork, since for some boards the id lives in the query string.
+ * Validates and canonicalises an incoming job URL (see src/lib/jobUrl.js).
+ * Returns the canonical URL plus the URL as typed, for matching rows stored
+ * before normalisation existed.
  */
-async function findByJobUrl({ supabase, userId, jobUrl }) {
+function parseJobUrl(raw) {
+  const result = validateUrl(raw);
+  if (!result.ok) return result;
+  if (result.value === null) return { ok: true, value: null, variants: [] };
+  const canonical = normalizeJobUrl(result.value);
+  return {
+    ok: true,
+    value: canonical,
+    variants: [...new Set([canonical, result.value])],
+  };
+}
+
+/**
+ * Finds this user's existing card for a job URL, if any. Compares canonical
+ * forms (LinkedIn's ?currentJobId=123 and /jobs/view/123 are one job;
+ * utm_* and similar are ignored) — the same normalisation applied when a card
+ * is stored, by both this route and the web form.
+ */
+async function findByJobUrl({ supabase, userId, variants }) {
+  if (variants.length === 0) return null;
   const { data, error } = await supabase
     .from("applications")
     .select("id, company_name, job_title")
     .eq("clerk_user_id", userId)
-    .eq("job_url", jobUrl)
+    .in("job_url", variants)
     .limit(1)
     .maybeSingle();
 
@@ -52,13 +74,21 @@ export async function GET(request) {
     const supabase = getSupabaseAdmin();
 
     const { searchParams } = new URL(request.url);
-    const jobUrl = searchParams.get("job_url")?.trim();
+    const rawUrl = searchParams.get("job_url")?.trim();
 
-    if (!jobUrl) {
+    if (!rawUrl) {
       return Response.json({ error: "job_url is required" }, { status: 400 });
     }
 
-    const existing = await findByJobUrl({ supabase, userId, jobUrl });
+    // A URL that can't be stored can't already be saved.
+    const urlResult = parseJobUrl(rawUrl);
+    if (!urlResult.ok) return Response.json({ application: null });
+
+    const existing = await findByJobUrl({
+      supabase,
+      userId,
+      variants: urlResult.variants,
+    });
 
     return Response.json({ application: existing ? summarize(existing) : null });
   } catch (err) {
@@ -92,14 +122,24 @@ export async function POST(request) {
   try {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
-    const body = await request.json().catch(() => ({}));
+    const parsed = await readJsonObject(request);
+    if (!parsed.ok) return badRequest(parsed.error);
+    const body = parsed.value;
 
-    const jobUrl = body.job_url?.trim() || null;
+    // Normalised the same way createApplication stores it, so the duplicate
+    // check compares like with like.
+    const urlResult = parseJobUrl(body.job_url);
+    if (!urlResult.ok) return badRequest(`Job URL: ${urlResult.error}`);
+    const jobUrl = urlResult.value;
 
     // Re-checked here and not only in the popup: the GET is advisory, and two
     // windows saving the same posting would otherwise both get through.
     if (jobUrl && body.allow_duplicate !== true) {
-      const existing = await findByJobUrl({ supabase, userId, jobUrl });
+      const existing = await findByJobUrl({
+        supabase,
+        userId,
+        variants: urlResult.variants,
+      });
       if (existing) {
         return Response.json(
           {
@@ -114,7 +154,11 @@ export async function POST(request) {
 
     const result = await createApplication({
       userId,
-      input: { ...body, source: body.source?.trim() || DEFAULT_SOURCE },
+      input: {
+        ...body,
+        source:
+          (typeof body.source === "string" && body.source.trim()) || DEFAULT_SOURCE,
+      },
     });
 
     if (!result.ok) {

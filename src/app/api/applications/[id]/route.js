@@ -3,7 +3,16 @@ import { ensureProfile } from "@/lib/profile";
 import { getSupabaseAdmin } from "@/lib/supabase";
 import { APPLICATION_SELECT } from "@/lib/queries";
 import { recordStatusEvent } from "@/lib/statusEvents";
-import { CARD_SIZES, isValidCardSize } from "@/lib/cardSize";
+import {
+  badRequest,
+  isOwnStatus,
+  isUuid,
+  readJsonObject,
+  validateApplicationPatch,
+} from "@/lib/validation";
+
+const notFound = () =>
+  Response.json({ error: "Application not found" }, { status: 404 });
 
 export const dynamic = "force-dynamic";
 
@@ -18,6 +27,7 @@ export async function GET(request, { params }) {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
     const { id } = await params;
+    if (!isUuid(id)) return notFound();
 
     const { data, error } = await supabase
       .from("applications")
@@ -28,7 +38,7 @@ export async function GET(request, { params }) {
 
     if (error) {
       if (error.code === "PGRST116") {
-        return Response.json({ error: "Application not found" }, { status: 404 });
+        return notFound();
       }
       throw new Error(error.message);
     }
@@ -51,47 +61,23 @@ export async function PATCH(request, { params }) {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
     const { id } = await params;
-    const body = await request.json();
+    if (!isUuid(id)) return notFound();
 
-    const allowed = [
-      "company_name",
-      "job_title",
-      "status_id",
-      "date_applied",
-      "job_url",
-      "deadline",
-      "salary",
-      "recruiter_name",
-      "recruiter_email",
-      "source",
-      "notes",
-      "card_size",
-      "is_archived",
-      "archived_reason",
-    ];
+    const parsed = await readJsonObject(request);
+    if (!parsed.ok) return badRequest(parsed.error);
 
-    const updates = {};
-    for (const key of allowed) {
-      if (key in body) {
-        updates[key] = body[key];
-      }
-    }
+    // Allowlist + per-field validation live in src/lib/validation.js.
+    const validated = validateApplicationPatch(parsed.value);
+    if (!validated.ok) return badRequest(validated.error);
+    const updates = validated.value;
 
     if (Object.keys(updates).length === 0) {
-      return Response.json({ error: "No valid fields to update" }, { status: 400 });
+      return badRequest("No valid fields to update");
     }
 
-    // null is meaningful: it hands the card back to profiles.default_card_size
-    // rather than pinning a size.
-    if ("card_size" in updates && updates.card_size !== null) {
-      if (!isValidCardSize(updates.card_size)) {
-        return Response.json(
-          {
-            error: `card_size must be null, or one of ${CARD_SIZES.join(", ")}`,
-          },
-          { status: 400 }
-        );
-      }
+    // A card may only point at one of this user's own statuses.
+    if (updates.status_id && !(await isOwnStatus(supabase, userId, updates.status_id))) {
+      return badRequest("Status is not valid");
     }
 
     if (updates.is_archived === true) {
@@ -127,7 +113,7 @@ export async function PATCH(request, { params }) {
 
     if (error) {
       if (error.code === "PGRST116") {
-        return Response.json({ error: "Application not found" }, { status: 404 });
+        return notFound();
       }
       throw new Error(error.message);
     }
@@ -158,6 +144,7 @@ export async function DELETE(request, { params }) {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
     const { id } = await params;
+    if (!isUuid(id)) return notFound();
 
     const { error } = await supabase
       .from("applications")

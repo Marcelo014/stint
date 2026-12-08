@@ -100,6 +100,6 @@ export function deadlineWarning({ deadline, isArchived, status, nowMs }) {
 export const DEADLINE_TONE_CLASS = {
   passed: "bg-card-hover text-text-subtle",
   soon: "bg-accent-soft text-text-muted",
-  urgent: "bg-status-applied/15 text-status-applied ring-1 ring-status-applied/40",
-  today: "bg-status-rejected text-white",
+  urgent: "bg-status-applied/15 text-warning-fg ring-1 ring-status-applied/40",
+  today: "bg-danger text-danger-fg",
 };

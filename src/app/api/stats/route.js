@@ -1,16 +1,9 @@
 import { auth } from "@clerk/nextjs/server";
 import { ensureProfile } from "@/lib/profile";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { fetchAllRows, getSupabaseAdmin } from "@/lib/supabase";
 import { computeStats } from "@/lib/stats";
 
 export const dynamic = "force-dynamic";
-
-/**
- * Supabase caps an unbounded select at 1000 rows. Stats are wrong rather
- * than slow if they silently truncate, so ask for a high explicit ceiling
- * and log when we actually hit it.
- */
-const ROW_CAP = 10000;
 
 // GET /api/stats — derived numbers for the dashboard summary and /stats.
 // ?view=summary returns only the summary block (the dashboard refetches it
@@ -28,19 +21,23 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const summaryOnly = searchParams.get("view") === "summary";
 
-    const [appsResult, eventsResult, statusesResult] = await Promise.all([
-      supabase
-        .from("applications")
-        .select(
-          "id, company_name, job_title, status_id, date_applied, source, is_archived, interview_rounds(id, is_completed)"
-        )
-        .eq("clerk_user_id", userId)
-        .limit(ROW_CAP),
-      supabase
-        .from("status_events")
-        .select("application_id, status_id, changed_at")
-        .eq("clerk_user_id", userId)
-        .limit(ROW_CAP),
+    // Applications and events are paged to completion — Supabase caps a
+    // single response at 1000 rows, and stats must never silently undercount.
+    const [applications, events, statusesResult] = await Promise.all([
+      fetchAllRows(() =>
+        supabase
+          .from("applications")
+          .select(
+            "id, company_name, job_title, status_id, date_applied, source, is_archived, interview_rounds(id, is_completed)"
+          )
+          .eq("clerk_user_id", userId)
+      ),
+      fetchAllRows(() =>
+        supabase
+          .from("status_events")
+          .select("id, application_id, status_id, changed_at")
+          .eq("clerk_user_id", userId)
+      ),
       supabase
         .from("statuses")
         .select("id, name, color_hex, sort_order")
@@ -48,19 +45,11 @@ export async function GET(request) {
         .order("sort_order", { ascending: true }),
     ]);
 
-    if (appsResult.error) throw new Error(appsResult.error.message);
-    if (eventsResult.error) throw new Error(eventsResult.error.message);
     if (statusesResult.error) throw new Error(statusesResult.error.message);
 
-    if (appsResult.data.length >= ROW_CAP || eventsResult.data.length >= ROW_CAP) {
-      console.warn(
-        `GET /api/stats: row cap hit for ${userId} — stats may be truncated`
-      );
-    }
-
     const stats = computeStats({
-      applications: appsResult.data,
-      events: eventsResult.data,
+      applications,
+      events,
       statuses: statusesResult.data,
     });
 

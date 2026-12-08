@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { getSupabaseAdmin } from "./supabase";
+import { AccountDeletionPendingError, deletionState } from "./accountDeletion";
 
 /**
  * Preset statuses seeded on first profile creation.
@@ -20,12 +22,87 @@ const PRESET_STATUSES = [
 ];
 
 /**
- * Ensures a Supabase profile row exists for the given Clerk user.
- * If the profile already exists, returns it immediately.
- * If not, creates the profile and seeds all 10 preset statuses.
+ * Deterministic id for one user's preset status: a UUID built from
+ * sha256("<userId>:<presetName>"). Seeding the same user twice — two tabs on
+ * first load, or a retry after a failed seed — therefore writes the SAME ids,
+ * and the primary key turns the second insert into a no-op. No extra unique
+ * constraint is needed for that guarantee.
+ */
+function presetStatusId(userId, presetName) {
+  const hex = createHash("sha256").update(`${userId}:${presetName}`).digest("hex");
+  // Shape it as an RFC 4122 v8 ("custom") UUID: version nibble 8, variant 10xx.
+  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `8${hex.slice(13, 16)}`,
+    `${variant}${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join("-");
+}
+
+/**
+ * Users whose preset statuses this server instance has already confirmed, so
+ * the extra count query runs once per user per instance rather than on every
+ * request. Purely an optimisation — losing it just means one more check.
+ */
+const presetsVerified = new Set();
+const PRESETS_VERIFIED_MAX = 10000;
+
+/**
+ * Seeds the preset statuses if this user has none. Safe to call repeatedly
+ * and concurrently: see presetStatusId.
+ */
+async function ensurePresetStatuses(supabase, userId) {
+  if (presetsVerified.has(userId)) return;
+
+  const { count, error: countError } = await supabase
+    .from("statuses")
+    .select("id", { count: "exact", head: true })
+    .eq("clerk_user_id", userId)
+    .eq("is_preset", true);
+
+  if (countError) {
+    throw new Error(`Failed to check preset statuses: ${countError.message}`);
+  }
+
+  if (!count) {
+    const rows = PRESET_STATUSES.map((s) => ({
+      id: presetStatusId(userId, s.name),
+      clerk_user_id: userId,
+      name: s.name,
+      color_hex: s.color_hex,
+      is_preset: true,
+      is_hidden: false,
+      sort_order: s.sort_order,
+    }));
+
+    const { error: seedError } = await supabase
+      .from("statuses")
+      .upsert(rows, { onConflict: "id", ignoreDuplicates: true });
+
+    if (seedError) {
+      throw new Error(`Failed to seed preset statuses: ${seedError.message}`);
+    }
+  }
+
+  if (presetsVerified.size >= PRESETS_VERIFIED_MAX) presetsVerified.clear();
+  presetsVerified.add(userId);
+}
+
+/**
+ * Ensures a Supabase profile row AND the preset statuses exist for the given
+ * Clerk user, returning the profile.
  *
- * Race-safe: plain INSERT catches unique_violation (23505) and
- * re-fetches instead of crashing on concurrent first-access calls.
+ * Safe to retry and to run concurrently:
+ *   - the profile INSERT treats unique_violation (23505) as "someone else
+ *     created it" and re-fetches;
+ *   - presets are seeded whenever the user has none — including a profile
+ *     left behind by an earlier failed seed — with deterministic ids, so two
+ *     first loads can't create duplicates.
+ * Any database failure throws; nothing is swallowed. Throws
+ * AccountDeletionPendingError instead of creating a profile for a user whose
+ * account is being (or has been) deleted.
  *
  * Call this at the top of every protected API route before doing
  * any database work.
@@ -38,63 +115,65 @@ const PRESET_STATUSES = [
 export async function ensureProfile(userId, opts = {}) {
   const supabase = getSupabaseAdmin();
 
-  // Check if profile already exists
   const { data: existing, error: fetchError } = await supabase
     .from("profiles")
     .select("*")
     .eq("clerk_user_id", userId)
-    .single();
+    .maybeSingle();
 
-  if (fetchError && fetchError.code !== "PGRST116") {
-    // PGRST116 = "no rows returned" — expected for new users
+  if (fetchError) {
     throw new Error(`Failed to fetch profile: ${fetchError.message}`);
   }
 
-  if (existing) return existing;
+  let profile = existing;
 
-  // Profile doesn't exist — create it
-  const { data: newProfile, error: insertError } = await supabase
-    .from("profiles")
-    .insert({
-      clerk_user_id: userId,
-      display_name: opts.displayName || null,
-    })
-    .select()
-    .single();
+  if (!profile) {
+    // A missing profile is either a first visit or an account being deleted
+    // (see src/lib/accountDeletion.js). Re-creating one mid-deletion would
+    // hide a failed deletion behind a fresh, empty account — so check first.
+    // Only this rare path pays for the Clerk lookup.
+    const state = await deletionState(userId);
+    if (state) throw new AccountDeletionPendingError(state === "deleted");
 
-  if (insertError) {
-    // 23505 = unique_violation — another call created the profile
-    // between our SELECT and INSERT. Just re-fetch.
-    if (insertError.code === "23505") {
-      const { data: raceProfile } = await supabase
+    const { data: created, error: insertError } = await supabase
+      .from("profiles")
+      .insert({
+        clerk_user_id: userId,
+        display_name: opts.displayName || null,
+      })
+      .select()
+      .single();
+
+    if (insertError) {
+      // 23505 = unique_violation — a concurrent call created the profile
+      // between our SELECT and INSERT. Use theirs.
+      if (insertError.code !== "23505") {
+        throw new Error(`Failed to create profile: ${insertError.message}`);
+      }
+
+      const { data: raced, error: racedError } = await supabase
         .from("profiles")
         .select("*")
         .eq("clerk_user_id", userId)
         .single();
-      return raceProfile;
+
+      if (racedError) {
+        throw new Error(`Failed to re-fetch profile: ${racedError.message}`);
+      }
+      profile = raced;
+    } else {
+      profile = created;
     }
-    throw new Error(`Failed to create profile: ${insertError.message}`);
   }
 
-  // Seed preset statuses for the new user
-  const statusRows = PRESET_STATUSES.map((s) => ({
-    clerk_user_id: userId,
-    name: s.name,
-    color_hex: s.color_hex,
-    is_preset: true,
-    is_hidden: false,
-    sort_order: s.sort_order,
-  }));
+  await ensurePresetStatuses(supabase, userId);
 
-  const { error: statusError } = await supabase
-    .from("statuses")
-    .insert(statusRows);
+  return profile;
+}
 
-  if (statusError) {
-    throw new Error(`Failed to seed preset statuses: ${statusError.message}`);
-  }
-
-  return newProfile;
+/** Drops this instance's "presets already seeded" note for a deleted user. */
+export function forgetProfileCache(userId) {
+  presetsVerified.delete(userId);
 }
 
 /**

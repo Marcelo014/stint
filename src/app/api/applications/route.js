@@ -3,6 +3,13 @@ import { ensureProfile } from "@/lib/profile";
 import { getSupabaseAdmin } from "@/lib/supabase";
 import { APPLICATION_SELECT } from "@/lib/queries";
 import { createApplication } from "@/lib/applications";
+import {
+  SEARCH_MAX,
+  badRequest,
+  buildIlikeOrFilter,
+  parsePagination,
+  readJsonObject,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -19,9 +26,11 @@ export async function GET(request) {
 
     const { searchParams } = new URL(request.url);
     const archived = searchParams.get("archived") === "true";
-    const limit = Math.min(parseInt(searchParams.get("limit") || "50", 10), 100);
-    const offset = parseInt(searchParams.get("offset") || "0", 10);
+    const { limit, offset } = parsePagination(searchParams);
     const search = searchParams.get("search")?.trim() || "";
+    if (search.length > SEARCH_MAX) {
+      return badRequest(`Search must be ${SEARCH_MAX} characters or fewer`);
+    }
     const sort = searchParams.get("sort") || "updated_desc";
 
     let query = supabase
@@ -31,9 +40,8 @@ export async function GET(request) {
       .eq("is_archived", archived);
 
     if (search) {
-      query = query.or(
-        `company_name.ilike.%${search}%,job_title.ilike.%${search}%`
-      );
+      // Escaped: "Meta (Facebook)", "Acme, Inc", "50%" all match literally.
+      query = query.or(buildIlikeOrFilter(["company_name", "job_title"], search));
     }
 
     switch (sort) {
@@ -74,7 +82,9 @@ export async function POST(request) {
 
   try {
     await ensureProfile(userId);
-    const body = await request.json();
+    const parsed = await readJsonObject(request);
+    if (!parsed.ok) return badRequest(parsed.error);
+    const body = parsed.value;
 
     // Shared with POST /api/extension/applications — see src/lib/applications.js
     const result = await createApplication({ userId, input: body });

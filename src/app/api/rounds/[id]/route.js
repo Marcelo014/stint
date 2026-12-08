@@ -1,7 +1,14 @@
 import { auth } from "@clerk/nextjs/server";
 import { ensureProfile } from "@/lib/profile";
 import { getSupabaseAdmin } from "@/lib/supabase";
-import { ROUND_TYPES } from "@/lib/rounds";
+import {
+  badRequest,
+  isUuid,
+  readJsonObject,
+  validateRoundPatch,
+} from "@/lib/validation";
+
+const notFound = () => Response.json({ error: "Round not found" }, { status: 404 });
 
 export const dynamic = "force-dynamic";
 
@@ -16,29 +23,18 @@ export async function PATCH(request, { params }) {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
     const { id } = await params;
-    const body = await request.json();
+    if (!isUuid(id)) return notFound();
 
-    const allowed = [
-      "round_type",
-      "scheduled_date",
-      "notes",
-      "is_completed",
-      "sort_order",
-    ];
+    const parsed = await readJsonObject(request);
+    if (!parsed.ok) return badRequest(parsed.error);
 
-    const updates = {};
-    for (const key of allowed) {
-      if (key in body) {
-        updates[key] = body[key];
-      }
-    }
+    // Allowlist + per-field validation live in src/lib/validation.js.
+    const validated = validateRoundPatch(parsed.value);
+    if (!validated.ok) return badRequest(validated.error);
+    const updates = validated.value;
 
     if (Object.keys(updates).length === 0) {
-      return Response.json({ error: "No valid fields to update" }, { status: 400 });
-    }
-
-    if ("round_type" in updates && !ROUND_TYPES.includes(updates.round_type)) {
-      return Response.json({ error: "Invalid round type" }, { status: 400 });
+      return badRequest("No valid fields to update");
     }
 
     const { data, error } = await supabase
@@ -51,7 +47,7 @@ export async function PATCH(request, { params }) {
 
     if (error) {
       if (error.code === "PGRST116") {
-        return Response.json({ error: "Round not found" }, { status: 404 });
+        return notFound();
       }
       throw new Error(error.message);
     }
@@ -74,6 +70,7 @@ export async function DELETE(request, { params }) {
     await ensureProfile(userId);
     const supabase = getSupabaseAdmin();
     const { id } = await params;
+    if (!isUuid(id)) return notFound();
 
     const { error } = await supabase
       .from("interview_rounds")
